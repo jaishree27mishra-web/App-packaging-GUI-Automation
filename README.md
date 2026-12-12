@@ -294,6 +294,30 @@ An AI model that runs on the VM itself. No license, no sign-in, and your logs do
 3. Choose a model. The tool shows the size and the license of each model and marks the one that fits the memory of this computer.
 4. The tool downloads the model and tests it with a short question. After that it is used automatically.
 
+In the window, the same setup is in menu **...** > **AI help**. With Foundry Local 0.14 or newer the tool downloads only the version for the processor (CPU), because on some graphics chips a model writes unreadable text.
+
+### Change the AI model
+
+**To another model of the list:** open menu **...** > **AI help** (console: `C`), then type `1` and the number of the new model. The tool downloads it, tests it and uses it from then on. The old model stays on the disk.
+
+| Model | Download (CPU) | Good for |
+| --- | --- | --- |
+| `phi-4-mini` | 4.8 GB | Best explanations. Advised from about 10 GB memory |
+| `qwen2.5-1.5b` | 1.8 GB | Faster, for computers with less memory |
+| `qwen2.5-0.5b` | 0.8 GB | Smallest and fastest, makes the most mistakes |
+
+**To any other model of Foundry Local:**
+
+1. Show the models for the processor: `foundry model list --variants --device cpu`
+2. Download one with its full name, for example: `foundry model download qwen2.5-7b-instruct-generic-cpu:4`
+3. Start the tool with it: `Start-IntuneAppWatch.cmd -AiModel qwen2.5-7b`
+
+`-AiModel` counts only for this start. It does not change the saved choice.
+
+**Which model is used now?** The line above the answer under **AI opinion** names it. The choice is saved per Windows user in `%LOCALAPPDATA%\IntuneAppWatch\localai.json`. Delete this file to start again without a choice.
+
+**Delete a model you do not need any more:** `foundry cache list --variants` shows the names, `foundry cache remove <name>` deletes one.
+
 Good to know:
 
 - The download needs the internet and, depending on the model, up to several GB of free space. The questions work without the internet.

@@ -212,7 +212,7 @@ function New-SolutionMessage {
     # The tab "Logs & solution" for the window. Step: Logs, Articles or Done.
     param([string]$Key, [string]$Core, $Analysis, [string]$Step = 'Done')
     $an = $Analysis; $sol = Get-Solution $an; $an.Solution = $sol
-    $busy = switch ($Step) { 'Logs' { 'Searching articles...' } 'Articles' { $(if ($Ai -ne 'Off' -and $an.Verdict.Status -eq 'FAILED') { 'Waiting for the AI. A local AI can take a few minutes.' }) } default { '' } }
+    $busy = switch ($Step) { 'Logs' { 'Searching articles...' } 'Articles' { $(if ($Ai -ne 'Off' -and $an.Verdict.Status -eq 'FAILED') { 'Waiting for the AI. A local AI can take a few minutes.' }) } 'Ask' { 'Asking the AI. A local AI can take a few minutes. You can look at other apps in the meantime.' } default { '' } }
     $blocks = @(Get-SolutionBlock $sol -NoWeb:$NoWeb)
     if ($busy) { $blocks = @(New-Block 'Working' @(New-Line $busy -Tone 'Dim')) + $blocks }
     [pscustomobject]@{ Key = $Key; Core = $Core; Step = $Step; Blocks = $blocks; CanVote = [bool]$sol.CanVote -and $Step -eq 'Done'; CanAsk = $Step -eq 'Done' -and -not ($an.Ai -and $an.Ai.Used) -and $Ai -ne 'Off'; HasPrompt = $Step -eq 'Done' }
@@ -269,7 +269,11 @@ function Invoke-DeepJob {
         $an = Invoke-Analysis $s $st (Get-Verdict $st $now) -OnStep { param($name, $x) Send-Window $deepShared 'Solution' (New-SolutionMessage $deepKey $deepCore $x $name) }
         $have = [pscustomobject]@{ An = $an; Core = $Job.Text }; $Cache[$key] = $have
     }
-    elseif ($Job.Kind -eq 'Ask' -and $have) { $have.An.Ai = Get-AiAnswer $have.An }
+    elseif ($Job.Kind -eq 'Ask' -and $have) {
+        Send-Window $Shared 'Solution' (New-SolutionMessage $key $have.Core $have.An 'Ask')
+        $have.An.Ai = Get-AiAnswer $have.An
+        Send-Window $Shared 'Note' $(if ($have.An.Ai.Used) { 'The AI answered. See the tab Logs & solution.' } else { "The AI gave no answer. $($have.An.Ai.Problem)" })
+    }
     elseif ($Job.Kind -eq 'Vote' -and $have) { Send-Window $Shared 'Note' (Save-SolutionVote $have.An (Get-Solution $have.An) $Job.Text) }
     elseif ($Job.Kind -eq 'Prompt' -and $have) {
         # Exactly what was sent to the AI, or what would be sent. Names and addresses are masked.
@@ -839,41 +843,41 @@ function Show-ToolWindow {
 # SIG # Begin signature block
 # MIIHIwYJKoZIhvcNAQcCoIIHFDCCBxACAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCAqCdpqLYCgww6J
-# 7DeDxppUoAh4gL9NNWgISCBYrbHH86CCBBEwggQNMIICdaADAgECAgkA86de/ZMB
-# UgowDQYJKoZIhvcNAQELBQAwKTEnMCUGA1UEAxMeSW50dW5lIEFwcCBXYXRjaCAo
-# c2VsZi1zaWduZWQpMB4XDTI2MTIxMTE3MDcyMFoXDTMxMTIxMjE3MDcyMFowKTEn
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCCq5jksxdcsH+IR
+# q9L7sLT6AuDgaRrlLNeKMD1SyB/NRaCCBBEwggQNMIICdaADAgECAgkAzciEtX5Q
+# eekwDQYJKoZIhvcNAQELBQAwKTEnMCUGA1UEAxMeSW50dW5lIEFwcCBXYXRjaCAo
+# c2VsZi1zaWduZWQpMB4XDTI2MTIxMTE4MTU1MFoXDTMxMTIxMjE4MTU1MFowKTEn
 # MCUGA1UEAxMeSW50dW5lIEFwcCBXYXRjaCAoc2VsZi1zaWduZWQpMIIBojANBgkq
-# hkiG9w0BAQEFAAOCAY8AMIIBigKCAYEAnfWsf8iN6F9J0zF5qq2vJHa5J8dAGG9A
-# e9+0MkGDaB0RkI5AmHi/i7Dpto8DPMiRneZVGpL0roCejHfc7zzKgxO9dNiY/o2g
-# I8NDlvP7UnacRgAHO1GwRKmCf3uRe+0k8m7Rkbzau8QxHPYMbiOuYmp0CqWAKGLO
-# Mnxy/TGt1cLbVjA5Z+8iF7GsH8O7gtaXvfEuaOnacVfRvJyi0SWR2WZyf7sWlk+V
-# Zop6rGEHhlllVS5aey/Q3muBUOvEy0l2lfBlS29EyMaQnONNaRuWtM5P10AewNud
-# XU7UrUH+Vz5875RnHy44uGExZkjIpiCoyDfNTY797ORLm/Le7jsjRR7iSOBXsY9d
-# xpgN3wc+ug71H+ckeeR49JKUuI7LXvmTFUrHpWJEkHwtSlIbN9jvgMjK6ekG2VIW
-# /tjZ5l5DTSmxLgLJtlqnDUtUtq7pBZ3paQCADHqnslRq5K0mm4mQJs9cr0+D402C
-# L3PiQ2yb8Jbh118loTpme1GHfeKljFF1AgMBAAGjODA2MAwGA1UdEwEB/wQCMAAw
+# hkiG9w0BAQEFAAOCAY8AMIIBigKCAYEAqkgfRIbOam2IkDj3V8ZdS0dt8fFoJH88
+# 30ahNvgMrce0VeqyOnEXdZwo/yoQ27kF7xSeLhazevFXqGPHuFDs7nm4gw7IHwkP
+# tZQ/osBE8L6MKOpslqyE51+IZ98PIGQa9tXplS7foy1vrt1k3KBRPneWevpSOElK
+# ywHbMxFRKGnmbq9PkozAmDknBxREhuJlIsnBvUlNNZM0ne+ITL9jvgCkFWcygs2F
+# edate1QgIS2UICXyYdXmftZC1kB58ceSIEf2YbEMNDOUQcU6y2kDawPZUxJHDjfx
+# pUKw/5lIn5GDpOewMtL20BmDtJB1CTqfPUWQGpyg5p9sGIlE/44lQTTbyJZj81wy
+# QljqsNLBydtpAjonKSBd3u6yWuJx/kYJLgXiehSWs48wAtNKwZCzX4+ch0Q8XRR9
+# 79sxuqa7dYFtxDM8FqLg2Mm9y3a2+blhLTMG6vCRngkl1ncCT9JaVXc7x6j85D8n
+# Z3fHDqnpTM+GAhXL0+s+YdKc0jTaxZj1AgMBAAGjODA2MAwGA1UdEwEB/wQCMAAw
 # DgYDVR0PAQH/BAQDAgeAMBYGA1UdJQEB/wQMMAoGCCsGAQUFBwMDMA0GCSqGSIb3
-# DQEBCwUAA4IBgQCNxtmgOxzaxwNn94VYI65H4+F86Xvu/ql0qqzkx28dkRpAIhb/
-# IepqJHVfUoXhBUOe2+0uLw6c85/rZPyqUMEZUNRyHoYKsBcAs85clu9+4RjW0awt
-# g63rtJ4A/bsyA/xYgshHjGxFTaxBXGcDUCbVtcADCb8EpWq8IeXo1MHWu+deRjS6
-# GoVdr54duNmZhaMXm6+U17n8522uJZRkmiwYomptDwhWM4H0jTzuoVAODjG3C4Z0
-# 30yawIVmXz62LcGCiZgzNrWs20Jds80DstBz26MVKTXvvP0NTo88nVF9buI0gTQV
-# J4BWKMJqBB1EJJCjAEE8E+kwBHGTpqOlZlG2b/1ctXM3GmMypSLIGeAK1s2o+Aps
-# XF7k2sx93iVCf7CJB8+JsGsQlpahflalUhPGeSQjmpRP/Pq7izon/3qO02z81oLb
-# 5JaEEvm4ySaOGgJ/YNKLGwIVVJbffUry/0fcJ80WOXM4bIeeu0+RuqJVCI3i13OJ
-# 3l3RQ+SL32aLSsYxggJoMIICZAIBATA2MCkxJzAlBgNVBAMTHkludHVuZSBBcHAg
-# V2F0Y2ggKHNlbGYtc2lnbmVkKQIJAPOnXv2TAVIKMA0GCWCGSAFlAwQCAQUAoIGE
+# DQEBCwUAA4IBgQCiFOtE9+phlaEivnsVfOilFnW8lN5Dgx+50jRCrNW77s4+7qFZ
+# XEIYrvKgblkLstHMOttRLT1pTXY4pvPP8XEOwBnX5pQqrxXLD8S4hIVMDCKgq/1W
+# 67EUHiRrATyLn8kXq5lzeUYKqN5HIAa/12McxqccNbMY5DpoT0FSOV9bOL1RnXDx
+# 9GuGgNzeJAL//uRjVZxUFPoasBMYHNLX8ucaGekiAegKM9CUnfln3KiLz64p3vjG
+# 4CKbpjvLtMV9lPebQE42IcVXDcQaKnIoN3S9eiEkHdbqLMRYT16Y3dywF32DkwJP
+# tHyoUJ5LfJ6TXVdNZT4wvgttFQ9dhZTewithr8QqLNbjWTjxRB97W+zBJpAzY/Zz
+# O6MwfIOCmq1K3WnBg65/sj6zdt614vU0ur/Pom67w5tPFzgYJvEYNxVx91u0jzHH
+# HCWfw/nRJaSm9a6VSs70x5O6amih7zQ4nXO5Iojb0M+pfJGrGHfkWG6IDTl9e4P/
+# RZNJms3tr5A1bMYxggJoMIICZAIBATA2MCkxJzAlBgNVBAMTHkludHVuZSBBcHAg
+# V2F0Y2ggKHNlbGYtc2lnbmVkKQIJAM3IhLV+UHnpMA0GCWCGSAFlAwQCAQUAoIGE
 # MBgGCisGAQQBgjcCAQwxCjAIoAKAAKECgAAwGQYJKoZIhvcNAQkDMQwGCisGAQQB
 # gjcCAQQwHAYKKwYBBAGCNwIBCzEOMAwGCisGAQQBgjcCARUwLwYJKoZIhvcNAQkE
-# MSIEILjwU82zhWlSCgTnwleNpr9FxwAuVCEhAfsaYhrI2wgZMA0GCSqGSIb3DQEB
-# AQUABIIBgHYpAoEaxX8E2vHjS66llffVdUR7AD7Gb0QZDqlScq8JHMUkUgqe4ERg
-# eVwoEDgCbeFZUpFE371ODNtBw41HP9uJD3HaqDkEv2MwkBAK0DhgDibR5QchtBGE
-# Fo+15h7NqdUxWj+83v06SU2T2So5I0oBQhnAt85uVsGUVxfYaibjS5g9FrgROVfO
-# Mxit1LmbBE4UdCVswDfgjgS34mUGC9JbxBWsKXxzimnETM0St2OgzeBcYTgtLaVt
-# 5XkgCLGF44cq40tF4gh5pSgXW25DWbKRMQWuJ9jPM7lhyrQ9hmUikojKJzke/klh
-# +4m40vj+JNMvw76+FIZxdtB9IR6U7kiQO8yNtfFq6AykRQ+oqr488mAG+h0IABpy
-# sBhr8LR3d7eUIImGJgRSX2plHLtfqno5YzjL+kLqrfenKHjhnKs1EqfOc28emDP/
-# 63AFkO+pAAAiStXCeK/56oyuO3teAqqLIs1R4jzoSl9h7NSJoDwfoweiUpTq9Xyo
-# XKp6hJ1EaA==
+# MSIEIML9Ob1XYX1NV7cvU2/ti4hQd9eSESISr3G8DOcMBJ0ZMA0GCSqGSIb3DQEB
+# AQUABIIBgJoPhZAHTvUyaTPmNAkGYH98/Xqv3iuElT6sfRtrj2x9KEJX+ASDrOaw
+# AB4qmh7PVuG7n7YhW6fifzCn6cxWflOnOJ5oosD3gEMAmrZxNjixQLAOqW4Z8Wrb
+# ULnT0a1XcjM+5TnVMPVwBUIOWS89oLoO4jycAcT9gW8xsjlcqJ1MrEwRZdhMKwJI
+# 2RAZUSCJZ9hjFcffAShXFlCIMhxceA3bcc8LLIfphmwxbDs7ZHK5XKZaFggcPlvq
+# /igFlze+QkwjzDahELL1Myijj+AkZf6O36gEIzF7Aa81Ki8z6IWovqV4gwSouXD4
+# kzjV3FEKNZ5EaY1C1nIHT30GP4YimAOyycVTZYaiNE0KstFcKSNlZIXo27EFqQ2y
+# 8yLntqiC/ZR/V/1INf4VirmDaki1Tdnd1/eXTJ8fmGLQ6U8lwEbIlwZaAB0j7rCN
+# zeNO4fe9bZcnRdvmpPPMpoq6SsfxmC0Fv8P1OFEaCqHX0cTZ1CtlNKP/j1840I3G
+# H20oQvC+1g==
 # SIG # End signature block

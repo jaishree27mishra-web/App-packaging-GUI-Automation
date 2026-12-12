@@ -4,6 +4,8 @@
 
 # Models the tool offers, best answers first. Only those that the list of Foundry Local really contains are shown.
 $script:LocalModels = 'phi-4-mini', 'qwen2.5-1.5b', 'qwen2.5-0.5b'
+# Models that passed the short test in this window, and why no model could be used.
+$script:LocalAiChecked = @{}; $script:LocalAiProblem = ''
 
 function Get-LocalAiFile { return (Join-Path $env:LOCALAPPDATA 'IntuneAppWatch\localai.json') }
 
@@ -14,10 +16,18 @@ function Get-LocalAiModel {
     return ''
 }
 
+function Get-LocalAiAvoid {
+    # Versions of a model that wrote unreadable text on this computer. A new setup clears the list.
+    $f = Get-LocalAiFile
+    if (Test-Path -LiteralPath $f) { try { return @((ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($f))).Avoid | Where-Object { $_ } | ForEach-Object { "$_" }) } catch { Write-Verbose 'The saved list is not readable.' } }
+    return @()
+}
+
 function Set-LocalAiModel {
-    param([string]$Model)
+    param([string]$Model, [string[]]$Avoid)
     $f = Get-LocalAiFile; $d = Split-Path $f; if (-not (Test-Path -LiteralPath $d)) { [void](New-Item -ItemType Directory -Path $d -Force) }
-    [IO.File]::WriteAllText($f, (@{ Model = $Model } | ConvertTo-Json -Compress))
+    $o = [ordered]@{ Model = $Model }; if ($Avoid) { $o.Avoid = @($Avoid) }
+    [IO.File]::WriteAllText($f, ($o | ConvertTo-Json -Compress))
 }
 
 function Get-ProgramFolder {
@@ -63,10 +73,56 @@ function Get-FoundryName {
     return @(foreach ($x in $j) { if ($x -is [string]) { $x } elseif ($x.id) { "$($x.id)" } elseif ($x.name) { "$($x.name)" } })
 }
 
+function Get-FoundryList {
+    # Models as Foundry Local 0.14 and newer list them on the command line. Nothing for an older version, which cannot write JSON.
+    param([string]$Exe, [string]$What)
+    $t = Invoke-Tool $Exe "$What --variants -o json" 60; $a = $t.IndexOf('{'); $b = $t.LastIndexOf('}'); if ($a -lt 0 -or $b -le $a) { return }
+    try { $j = ConvertFrom-Json -InputObject $t.Substring($a, $b - $a + 1) } catch { return }
+    if (-not $j.PSObject.Properties['variants']) { return }
+    return [pscustomobject]@{ List = @($j.variants | Where-Object { $_ -and $_.variantId }) }
+}
+
+function Test-LocalModel {
+    # One short question before a model is trusted. On some graphics chips a model writes unreadable text and does not stop.
+    # Good, Bad (unreadable) or None (no answer). A good model is tested only once in a window.
+    param([string]$Url, [string]$Model)
+    if ($script:LocalAiChecked[$Model]) { return 'Good' }
+    foreach ($n in 8, 40) {
+        $body = @{ model = $Model; temperature = 0; max_tokens = $n; stream = $false; messages = @(@{ role = 'user'; content = 'Answer only with the word READY.' }) } | ConvertTo-Json -Depth 6
+        try { $a = "$((ConvertFrom-Json -InputObject (Invoke-LocalApi "$Url/v1/chat/completions" $body 120)).choices[0].message.content)" } catch { return 'None' }
+        if ($a -match '(?i)\bready\b|^\s*<think') { $script:LocalAiChecked[$Model] = $true; return 'Good' }
+    }
+    return 'Bad'
+}
+
+function Find-FoundryVariant {
+    # Foundry Local 0.14 and newer: takes only a downloaded model, loads it and tests it. Returns Url and Model, or nothing and the reason in LocalAiProblem.
+    param([string]$Exe, [string]$Base, [object[]]$List, [string]$Wanted)
+    $saved = Get-LocalAiModel; $avoid = @(Get-LocalAiAvoid); $bad = ''
+    $chat = @($List | Where-Object { ($_.type -eq 'Chat' -or -not $_.type) -and $_.variantId -notmatch '(?i)embed|whisper|cloud' -and (-not $Wanted -or $_.alias -eq $Wanted -or $_.variantId -like "*$Wanted*") })
+    # The chosen model first, then the ones the tool knows, best answers first. The version for the processor goes before the one for the graphics chip.
+    $chat = @($chat | Sort-Object { -not ($saved -and $_.alias -eq $saved) }, { $i = [array]::IndexOf($script:LocalModels, "$($_.alias)"); if ($i -lt 0) { 99 } else { $i } }, { $_.device -ne 'Cpu' }, { -not $_.loaded })
+    foreach ($v in $chat) {
+        if ($avoid -contains $v.variantId) { if (-not $bad) { $bad = $v.alias }; continue }
+        if (-not $v.loaded) { [void](Invoke-Tool $Exe "model load $(ConvertTo-NativeArgument $v.variantId)" 180) }
+        switch (Test-LocalModel $Base $v.variantId) {
+            'Good' { return [pscustomobject]@{ Url = $Base; Model = $v.variantId } }
+            'None' { $script:LocalAiProblem = "The local AI ($($v.variantId)) did not answer the short test. It may still be busy with an earlier question, or the memory is full. Close other programs and try again in some minutes."; return }
+            'Bad' {
+                if (-not $bad) { $bad = $v.alias }; $avoid += $v.variantId; Set-LocalAiModel $saved $avoid
+                [void](Invoke-Tool $Exe "model unload $(ConvertTo-NativeArgument $v.variantId)" 60)
+            }
+        }
+    }
+    if ($bad) { $script:LocalAiProblem = "The local AI model $bad writes unreadable text on the graphics chip of this computer. Open menu ... > AI help and choose the local AI again: the tool then downloads the version for the processor." }
+}
+
 function Find-FoundryModel {
     # A model that is in memory, otherwise a downloaded one, which is loaded first. Returns Url and Model, or nothing.
     param([string]$Exe, [string]$Wanted)
-    $base = Get-FoundryUrl $Exe; if (-not $base) { return }
+    $base = Get-FoundryUrl $Exe; if (-not $base) { $script:LocalAiProblem = 'Foundry Local is installed, but it did not start. Run "foundry server restart" in a new window and try again.'; return }
+    $new = Get-FoundryList $Exe 'cache list'; if ($new) { return Find-FoundryVariant $Exe $base $new.List $Wanted }
+    # Older versions of Foundry Local.
     $saved = Get-LocalAiModel
     $choose = { param($names) if ($Wanted) { Select-ChatModel $names $Wanted } else { $m = if ($saved) { Select-ChatModel $names $saved }; if ($m) { $m } else { Select-ChatModel $names '' } } }
     $m = & $choose (Get-FoundryName "$base/openai/loadedmodels")
@@ -100,14 +156,16 @@ function Get-Hardware {
 
 function Get-ModelOffer {
     # The offered models with size and license from the list of Foundry Local. Without the list only the names are known.
-    param([string]$Base, $Hardware)
-    $list = @(); try { $j = ConvertFrom-Json -InputObject (Invoke-LocalApi "$Base/foundry/list" '' 60); $list = @(if ($j -isnot [array] -and $j.models) { $j.models } else { $j }) } catch { Write-Verbose 'The list of models is not readable.' }
+    param([string]$Base, $Hardware, [string]$Exe)
+    $new = if ($Exe) { Get-FoundryList $Exe 'model list' }
+    # Only the versions for the processor: on some graphics chips a model writes unreadable text.
+    $list = @(); if ($new) { $list = @($new.List | Where-Object { $_.device -eq 'Cpu' }) } else { try { $j = ConvertFrom-Json -InputObject (Invoke-LocalApi "$Base/foundry/list" '' 60); $list = @(if ($j -isnot [array] -and $j.models) { $j.models } else { $j }) } catch { Write-Verbose 'The list of models is not readable.' } }
     $list = @($list | Where-Object { $_ -and $_.alias })
     $out = @(foreach ($n in $script:LocalModels) {
             $v = @($list | Where-Object { $_.alias -eq $n }); if ($list.Count -and -not $v.Count) { continue }
             # One model has several files, one for each kind of hardware. Foundry Local picks the right one, so a range is shown.
             $mb = @($v | ForEach-Object { [double]$_.fileSizeMb } | Where-Object { $_ -gt 0 } | Sort-Object)
-            [pscustomobject]@{ Name = $n; Min = $(if ($mb.Count) { $mb[0] / 1024 } else { 0 }); Max = $(if ($mb.Count) { $mb[-1] / 1024 } else { 0 }); License = "$(@($v | ForEach-Object { "$($_.license)" } | Where-Object { $_ } | Select-Object -Unique) -join ', ')"; Advice = $false }
+            [pscustomobject]@{ Name = $n; Id = $(if ($new -and $v.Count) { $v[0].variantId } else { $n }); Min = $(if ($mb.Count) { $mb[0] / 1024 } else { 0 }); Max = $(if ($mb.Count) { $mb[-1] / 1024 } else { 0 }); License = "$(@($v | ForEach-Object { "$($_.license)" } | Where-Object { $_ } | Select-Object -Unique) -join ', ')"; Advice = $false }
         })
     # Windows and the tested app need memory too, so a model may use about half of it.
     $fit = @($out | Where-Object { -not $Hardware.Memory -or $(if ($_.Max) { $_.Max * 2 -le $Hardware.Memory } else { $_.Name -ne 'phi-4-mini' -or $Hardware.Memory -ge 12 }) })
@@ -152,7 +210,7 @@ function Connect-LocalAi {
     Write-Host '  Starting the local AI and reading the list of models...' -ForegroundColor DarkGray
     $base = Get-FoundryUrl $exe
     if (-not $base) { Write-Wrapped 'The local AI did not start. Run "foundry server restart" in a new window, then press C again.' '  ' '' 'Yellow'; return $false }
-    $offer = @(Get-ModelOffer $base $hw)
+    $offer = @(Get-ModelOffer $base $hw $exe)
     if (-not $offer.Count) { Write-Wrapped 'Foundry Local does not offer the models that the tool knows. Run "foundry model list" in a new window, download one, and start the tool with -AiModel and its name.' '  ' '' 'Yellow'; return $false }
     Write-Host ''; Write-Host '  Which model? A larger one explains errors better, but needs more memory and time.' -ForegroundColor Cyan
     for ($n = 0; $n -lt $offer.Count; $n++) {
@@ -164,11 +222,12 @@ function Connect-LocalAi {
     $o = $offer[$n - 1]
     if ($o.Max -and $hw.Free -and $o.Max + 2 -gt $hw.Free) { Write-Wrapped "There may not be enough free space on $($hw.Drive): $($hw.Free) GB free, the model needs up to $($o.Max.ToString('0.0', [Globalization.CultureInfo]::InvariantCulture)) GB." '  ' '' 'Yellow'; if ((Read-Host '  Continue? (Y = yes, Enter = no)') -ne 'y') { return $false } }
     Write-Host "  Downloading $($o.Name). This can take some minutes..." -ForegroundColor DarkGray
-    $x = Invoke-Console $exe @('model', 'download', $o.Name)
+    $x = Invoke-Console $exe @('model', 'download', $o.Id)
     if ($x -ne 0) { Write-Wrapped "The model was not downloaded (exit code $x). Check the internet connection or the proxy, then press C again." '  ' '' 'Yellow'; return $false }
     Write-Host '  Testing the model with one short question. The first start is slow...' -ForegroundColor DarkGray
-    $old = Get-LocalAiModel; Set-LocalAiModel $o.Name
-    $r = Invoke-LocalQuestion (Find-LocalAi '' $o.Name) 'Answer only with the word READY.' 240
+    $old = Get-LocalAiModel; $script:LocalAiChecked = @{}; Set-LocalAiModel $o.Name
+    $ai = Find-LocalAi '' $o.Name
+    $r = Invoke-LocalQuestion $ai 'Answer only with the word READY.' 240
     if ($r.Answer) { Write-Host "  The local AI is ready ($($r.Model)). It is asked when no article explains an error, and when you press C." -ForegroundColor Green; return $true }
     Set-LocalAiModel $old
     Write-Wrapped "The local AI does not answer yet. $($r.Problem)" '  ' '' 'Yellow'
@@ -189,41 +248,41 @@ function Show-AiMenu {
 # SIG # Begin signature block
 # MIIHIwYJKoZIhvcNAQcCoIIHFDCCBxACAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCB6MVTrNxHCFXx4
-# mLVV/gURsN2YKwE+kXnrO92HWVLu+KCCBBEwggQNMIICdaADAgECAgkA86de/ZMB
-# UgowDQYJKoZIhvcNAQELBQAwKTEnMCUGA1UEAxMeSW50dW5lIEFwcCBXYXRjaCAo
-# c2VsZi1zaWduZWQpMB4XDTI2MTIxMTE3MDcyMFoXDTMxMTIxMjE3MDcyMFowKTEn
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCBxhmZyDoqgqSLG
+# RK+k4tEllj8NrUfW+7KaHPF7tyYEhqCCBBEwggQNMIICdaADAgECAgkAzciEtX5Q
+# eekwDQYJKoZIhvcNAQELBQAwKTEnMCUGA1UEAxMeSW50dW5lIEFwcCBXYXRjaCAo
+# c2VsZi1zaWduZWQpMB4XDTI2MTIxMTE4MTU1MFoXDTMxMTIxMjE4MTU1MFowKTEn
 # MCUGA1UEAxMeSW50dW5lIEFwcCBXYXRjaCAoc2VsZi1zaWduZWQpMIIBojANBgkq
-# hkiG9w0BAQEFAAOCAY8AMIIBigKCAYEAnfWsf8iN6F9J0zF5qq2vJHa5J8dAGG9A
-# e9+0MkGDaB0RkI5AmHi/i7Dpto8DPMiRneZVGpL0roCejHfc7zzKgxO9dNiY/o2g
-# I8NDlvP7UnacRgAHO1GwRKmCf3uRe+0k8m7Rkbzau8QxHPYMbiOuYmp0CqWAKGLO
-# Mnxy/TGt1cLbVjA5Z+8iF7GsH8O7gtaXvfEuaOnacVfRvJyi0SWR2WZyf7sWlk+V
-# Zop6rGEHhlllVS5aey/Q3muBUOvEy0l2lfBlS29EyMaQnONNaRuWtM5P10AewNud
-# XU7UrUH+Vz5875RnHy44uGExZkjIpiCoyDfNTY797ORLm/Le7jsjRR7iSOBXsY9d
-# xpgN3wc+ug71H+ckeeR49JKUuI7LXvmTFUrHpWJEkHwtSlIbN9jvgMjK6ekG2VIW
-# /tjZ5l5DTSmxLgLJtlqnDUtUtq7pBZ3paQCADHqnslRq5K0mm4mQJs9cr0+D402C
-# L3PiQ2yb8Jbh118loTpme1GHfeKljFF1AgMBAAGjODA2MAwGA1UdEwEB/wQCMAAw
+# hkiG9w0BAQEFAAOCAY8AMIIBigKCAYEAqkgfRIbOam2IkDj3V8ZdS0dt8fFoJH88
+# 30ahNvgMrce0VeqyOnEXdZwo/yoQ27kF7xSeLhazevFXqGPHuFDs7nm4gw7IHwkP
+# tZQ/osBE8L6MKOpslqyE51+IZ98PIGQa9tXplS7foy1vrt1k3KBRPneWevpSOElK
+# ywHbMxFRKGnmbq9PkozAmDknBxREhuJlIsnBvUlNNZM0ne+ITL9jvgCkFWcygs2F
+# edate1QgIS2UICXyYdXmftZC1kB58ceSIEf2YbEMNDOUQcU6y2kDawPZUxJHDjfx
+# pUKw/5lIn5GDpOewMtL20BmDtJB1CTqfPUWQGpyg5p9sGIlE/44lQTTbyJZj81wy
+# QljqsNLBydtpAjonKSBd3u6yWuJx/kYJLgXiehSWs48wAtNKwZCzX4+ch0Q8XRR9
+# 79sxuqa7dYFtxDM8FqLg2Mm9y3a2+blhLTMG6vCRngkl1ncCT9JaVXc7x6j85D8n
+# Z3fHDqnpTM+GAhXL0+s+YdKc0jTaxZj1AgMBAAGjODA2MAwGA1UdEwEB/wQCMAAw
 # DgYDVR0PAQH/BAQDAgeAMBYGA1UdJQEB/wQMMAoGCCsGAQUFBwMDMA0GCSqGSIb3
-# DQEBCwUAA4IBgQCNxtmgOxzaxwNn94VYI65H4+F86Xvu/ql0qqzkx28dkRpAIhb/
-# IepqJHVfUoXhBUOe2+0uLw6c85/rZPyqUMEZUNRyHoYKsBcAs85clu9+4RjW0awt
-# g63rtJ4A/bsyA/xYgshHjGxFTaxBXGcDUCbVtcADCb8EpWq8IeXo1MHWu+deRjS6
-# GoVdr54duNmZhaMXm6+U17n8522uJZRkmiwYomptDwhWM4H0jTzuoVAODjG3C4Z0
-# 30yawIVmXz62LcGCiZgzNrWs20Jds80DstBz26MVKTXvvP0NTo88nVF9buI0gTQV
-# J4BWKMJqBB1EJJCjAEE8E+kwBHGTpqOlZlG2b/1ctXM3GmMypSLIGeAK1s2o+Aps
-# XF7k2sx93iVCf7CJB8+JsGsQlpahflalUhPGeSQjmpRP/Pq7izon/3qO02z81oLb
-# 5JaEEvm4ySaOGgJ/YNKLGwIVVJbffUry/0fcJ80WOXM4bIeeu0+RuqJVCI3i13OJ
-# 3l3RQ+SL32aLSsYxggJoMIICZAIBATA2MCkxJzAlBgNVBAMTHkludHVuZSBBcHAg
-# V2F0Y2ggKHNlbGYtc2lnbmVkKQIJAPOnXv2TAVIKMA0GCWCGSAFlAwQCAQUAoIGE
+# DQEBCwUAA4IBgQCiFOtE9+phlaEivnsVfOilFnW8lN5Dgx+50jRCrNW77s4+7qFZ
+# XEIYrvKgblkLstHMOttRLT1pTXY4pvPP8XEOwBnX5pQqrxXLD8S4hIVMDCKgq/1W
+# 67EUHiRrATyLn8kXq5lzeUYKqN5HIAa/12McxqccNbMY5DpoT0FSOV9bOL1RnXDx
+# 9GuGgNzeJAL//uRjVZxUFPoasBMYHNLX8ucaGekiAegKM9CUnfln3KiLz64p3vjG
+# 4CKbpjvLtMV9lPebQE42IcVXDcQaKnIoN3S9eiEkHdbqLMRYT16Y3dywF32DkwJP
+# tHyoUJ5LfJ6TXVdNZT4wvgttFQ9dhZTewithr8QqLNbjWTjxRB97W+zBJpAzY/Zz
+# O6MwfIOCmq1K3WnBg65/sj6zdt614vU0ur/Pom67w5tPFzgYJvEYNxVx91u0jzHH
+# HCWfw/nRJaSm9a6VSs70x5O6amih7zQ4nXO5Iojb0M+pfJGrGHfkWG6IDTl9e4P/
+# RZNJms3tr5A1bMYxggJoMIICZAIBATA2MCkxJzAlBgNVBAMTHkludHVuZSBBcHAg
+# V2F0Y2ggKHNlbGYtc2lnbmVkKQIJAM3IhLV+UHnpMA0GCWCGSAFlAwQCAQUAoIGE
 # MBgGCisGAQQBgjcCAQwxCjAIoAKAAKECgAAwGQYJKoZIhvcNAQkDMQwGCisGAQQB
 # gjcCAQQwHAYKKwYBBAGCNwIBCzEOMAwGCisGAQQBgjcCARUwLwYJKoZIhvcNAQkE
-# MSIEIAMQn9MBuy6QmNv3di7lHu/xVos1os6ig8+3Fop+sUZxMA0GCSqGSIb3DQEB
-# AQUABIIBgCnzLIrlP4JOml8EZuGEpvgPIpgEjQccv6g4Nu9siTC/5x+GvQAaHN5e
-# dI87vZmdDTi8rL6SH43o8MXU/318PXUan7pb+HE4HXtJwTCAkK9XcskCTR1u8jMZ
-# yaSqBSt30bqMq7nBKEP6+n+yDqvHGdepUIfea63E7UDhcTrbUvbaz+Scp6PzhNlJ
-# iBcmtCkqVaG0eWnonDVPLS3qkhjkKV+IC94yc3Hs+ZIeEzOSzxOkMXX+TM31yzJr
-# 4eiNHlJNi02y9tbXI17RJy+DTG+kUCf+y1VlKxkF2bpsu8Djv9hGY3Tbtv59mkdQ
-# 4qxn9swuWRipxRHuANm7zsBhl8Rvp5QrHn1DQSDKHUB3Ea0JQmfiH7Jk4LVIXaqd
-# 8ScrW+zDP5Hv+avTpcQJJKtftQQzDUP5CWNttTxVczfpmSe2ifGx4TVABlfKnboo
-# GHWu6Q4yMEgrCxSSnra0rN/kav8ZdkA4NgF0Qd/n4wnvAOEmT3miejf8nUSD+tZ5
-# D8Woaq2wyw==
+# MSIEIKh3zwqhAi4No6sfrKtEb5hQfFrzGUaA7xVdWaVEa6WpMA0GCSqGSIb3DQEB
+# AQUABIIBgD1xJdkl1UfZILl0EMT9NaMPtBXPJ19IMgMAtKMnDNu4tEe53nj6olz1
+# aek4E4l9CdvxWKN+cceOeNOXJZtcAwOlC0wgGi37yNWZEy0D5W8Zjrbs8ldyaWqs
+# cpmLDeLJCg/KjR9Yu9atMBOC9z3gThAOm44rEoV4skBNBkp8iO9DLHe2HXXysRF1
+# PfzaSxUgWbNf79ssXorfwePCJg6zuUFqhKWUlwHeCY/qOaqxS8+YJGZ49ZdWvkb7
+# GXIhn9iilR1bj9w+YN/Meemt/QyOsLx4L910Bue/7aEeMacOVxVmxa/0a56B1ybf
+# ZONaZJkrHaTfRtL9+GXR/CDk29cewb8PIZlgJ/Bvc3egm66tpCsf0vw4WMaVMThy
+# aWuRuy9MmozApLY1RNwNKipVIZv1juoxqtRzAwWEbLXcd59eodSvFpbGohytbQF7
+# mbSqe5mGwgyeys50lbBcmYR+kNcVzH0Tq0JotWBUzU7a6Cgn4thfskefkt2EpmF0
+# 9blIEuOsOQ==
 # SIG # End signature block
