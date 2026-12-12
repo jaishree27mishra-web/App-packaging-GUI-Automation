@@ -58,13 +58,17 @@ function Write-Verdict {
     if ($v.Fix.Count) { Write-Host ''; Write-Host '  WHAT TO DO' -ForegroundColor Cyan; $i = 1; foreach ($x in $v.Fix) { Write-Wrapped $x '  ' "$i. "; $i++ } }
     $kt = Get-KnownText $Analysis
     if ($kt.Count) { Write-Host ''; Write-Host '  FROM YOUR DATABASE' -ForegroundColor Cyan; foreach ($x in $kt) { Write-Wrapped $x '  ' '- ' } }
-    if ($Analysis.Web) {
+    # The solution with its sources, the articles that were reviewed, and the AI opinion.
+    $sol = try { Get-Solution $Analysis } catch { Write-ToolError 'Console: solution' $_; $null }
+    if ($sol -and $sol.Status -eq 'FAILED') { Write-Solution $sol }
+    elseif ($Analysis.Web) {
         Write-Host ''; Write-Host '  ARTICLES FOR THIS ERROR' -ForegroundColor Cyan
         if ($Analysis.Web.Articles.Count) { foreach ($a in ($Analysis.Web.Articles | Select-Object -First 5)) { Write-Wrapped "$($a.Title)  [$($a.Tier): $($a.Source)]" '  ' '- ' 'White'; Write-Host "    $($a.Url)" -ForegroundColor DarkGray } }
         elseif (-not $Analysis.Web.Online) { Write-Host '  No internet access, so no articles were searched.' -ForegroundColor Yellow }
         else { Write-Host '  No article contains this error code.' -ForegroundColor Yellow }
     }
     if ($Analysis.Ai) { Write-AiText $Analysis.Ai }
+    if ($Analysis.PSObject.Properties['Check'] -and $Analysis.Check) { Write-Host ''; Write-Host "  PACKAGE CHECK: $($Analysis.Check.Answer)" -ForegroundColor $(switch ($Analysis.Check.Answer) { 'Not ready' { 'Red' } 'Ready with remarks' { 'Yellow' } default { 'Green' } }); Write-Wrapped $Analysis.Check.Why '  ' '' 'Gray'; foreach ($i in ($Analysis.Check.Items | Where-Object { $_.Status -eq 'Finding' } | Select-Object -First 5)) { Write-Wrapped "$($i.Area): $($i.Text)" '  ' "[$($i.Severity)] " $(if ($i.Severity -eq 'High') { 'Red' } else { 'Gray' }) } }
     if ($ReportFile) { Write-Host ''; Write-Host "  Report: $ReportFile" -ForegroundColor Green }
     Write-Host ''
 }
@@ -109,7 +113,7 @@ summary{cursor:pointer;font-weight:600}button{font:inherit;padding:6px 12px;bord
 
 function New-HtmlReport {
     param($Analysis, [string]$Path)
-    $v = $Analysis.Verdict; $s = $Analysis.State; $h = New-Object System.Text.StringBuilder
+    $v = $Analysis.Verdict; $s = $Analysis.State; $h = New-Object System.Text.StringBuilder; $who = Get-AppSource $s.Policy
     $cls = switch ($v.Status) { 'SUCCESS' { 'good' } 'FAILED' { 'bad' } default { 'warn' } }
     $ap = { param($x) [void]$h.AppendLine($x) }
     $list = { param($items, $tag) if (@($items).Count) { & $ap "<$tag>"; foreach ($i in $items) { $t = Protect-Html $i; $t = [regex]::Replace($t, 'https://[^\s<]+', '<a href="$0" rel="noreferrer noopener" target="_blank">$0</a>'); & $ap "<li>$t</li>" }; & $ap "</$tag>" } }
@@ -151,22 +155,16 @@ function New-HtmlReport {
         & $ap '</section>'
     }
 
-    if ($Analysis.Web) {
-        & $ap '<section><h2>Articles for this error</h2>'
-        if ($Analysis.Web.Articles.Count) { foreach ($a in $Analysis.Web.Articles) { & $ap "<h3><a href=`"$(Protect-Html $a.Url)`" rel=`"noreferrer noopener`" target=`"_blank`">$(Protect-Html $a.Title)</a></h3><div class=`"dim`">$(Protect-Html $a.Tier) &middot; $(Protect-Html $a.Source)$(if ($a.Date) { " &middot; $(Protect-Html $a.Date)" })</div>$(if ($a.Excerpt) { '<p>' + (Protect-Html $a.Excerpt) + '</p>' })" } }
-        elseif (-not $Analysis.Web.Online) { & $ap '<p>No internet access, so no articles were searched.</p>' } else { & $ap '<p>No article in the searched sources contains this error code.</p>' }
-        $q = [uri]::EscapeDataString("Intune Win32 app $($Analysis.Web.Query)")
+    # Logs & solution: the same content as the tab in the window. It replaces the old lists of articles and the AI text.
+    $sol = try { Get-Solution $Analysis } catch { Write-ToolError 'Report: solution' $_; $null }
+    Add-SolutionSection $h $sol
+    if ($Analysis.Web -and $Analysis.Web.Query) {
+        $q = [uri]::EscapeDataString("$(if ($who -eq 'Intune') { 'Intune Win32 app' } else { "$who application" }) $($Analysis.Web.Query)")
         & $ap "<p class=`"dim`">Search yourself: <a href=`"https://www.bing.com/search?q=$q`" rel=`"noreferrer noopener`" target=`"_blank`">Bing</a> &middot; <a href=`"https://www.google.com/search?q=$q`" rel=`"noreferrer noopener`" target=`"_blank`">Google</a> &middot; <a href=`"https://www.reddit.com/r/Intune/search/?q=$q&amp;restrict_sr=1`" rel=`"noreferrer noopener`" target=`"_blank`">Reddit r/Intune</a></p>"
-        if ($Analysis.Web.NoAnswer.Count) { & $ap "<p class=`"dim`">No answer from: $(Protect-Html ($Analysis.Web.NoAnswer -join ', '))</p>" }
-        & $ap '</section>'
     }
-
-    if ($Analysis.Ai) {
-        & $ap "<section><h2>$(if ($Analysis.Ai.Used) { 'AI suggestion (not verified)' } else { 'Ask an AI' })</h2>"
-        if ($Analysis.Ai.Used) { & $ap "<p class=`"dim`">$(Protect-Html (Get-AiSource $Analysis.Ai)) An AI makes mistakes, so check every point.</p><pre>$(Protect-Html $Analysis.Ai.Answer)</pre>" }
-        else { & $ap "<p>$(Protect-Html $Analysis.Ai.Problem) You can paste this prompt into <a href=`"https://m365.cloud.microsoft/chat`" rel=`"noreferrer noopener`" target=`"_blank`">Microsoft Copilot Chat</a>. Names, IDs and addresses are masked, but read it before you send it.</p>" }
-        & $ap "<details$(if (-not $Analysis.Ai.Used) { ' open' })><summary>Prompt</summary><pre id=`"prompt`">$(Protect-Html $Analysis.Ai.Prompt)</pre><button type=`"button`" onclick=`"var b=this;navigator.clipboard.writeText(document.getElementById('prompt').innerText).then(function(){b.textContent='Copied'})`">Copy prompt</button></details></section>"
-    }
+    if ($Analysis.Ai -and -not $Analysis.Ai.Used -and $Analysis.Ai.Prompt) { & $ap "<p class=`"dim`">You can paste the prompt above into <a href=`"https://m365.cloud.microsoft/chat`" rel=`"noreferrer noopener`" target=`"_blank`">Microsoft Copilot Chat</a>. Names, IDs and addresses are masked, but read it before you send it.</p>" }
+    $chk = if ($Analysis.PSObject.Properties['Check']) { $Analysis.Check } else { $null }
+    Add-CheckSection $h $chk
 
     & $ap '<section><h2>Timeline</h2><div class="scroll"><table>'
     foreach ($e in ($s.Timeline | Select-Object -Last 60)) { & $ap "<tr><td class=`"n dim`">$(if ($e.Time) { $e.Time.ToString('yyyy-MM-dd HH:mm:ss') })</td><td class=`"n`">$(Protect-Html $e.Stage)</td><td class=`"t-$($e.Level)`">$(Protect-Html $e.Text)</td></tr>" }
@@ -181,23 +179,24 @@ function New-HtmlReport {
         if ($Analysis.EventsNotReadable.Count) { & $ap "<p class=`"t-Warn`">Not readable (start the tool as administrator): $(Protect-Html ($Analysis.EventsNotReadable -join ', '))</p>" }
         & $ap '</section><section><h2>Registry</h2>'
         if ($Analysis.Registry.Count) { & $ap '<div class="scroll"><table><tr><th>Scope</th><th>State</th><th>Enforcement</th><th>Error</th><th>Last start</th></tr>'; foreach ($r in $Analysis.Registry) { & $ap "<tr><td>$(Protect-Html $r.Scope)</td><td>$(Protect-Html $r.Compliance)</td><td>$(Protect-Html $r.Enforcement)</td><td>$(if ($r.ErrorCode) { Protect-Html (Get-ErrorInfo $r.ErrorCode).Display })</td><td class=`"n`">$(if ($r.LastStart) { $r.LastStart.ToString('yyyy-MM-dd HH:mm') })</td></tr>" }; & $ap '</table></div>' }
-        else { & $ap "<p>$(if ($Analysis.IsAdmin) { 'No stored result for this app under HKLM\SOFTWARE\Microsoft\IntuneManagementExtension\Win32Apps.' } else { 'The Intune registry keys can only be read as administrator.' })</p>" }
+        else { & $ap "<p>$(if ($who -ne 'Intune') { "$who installs this app, so Intune stores nothing about it in the registry." } elseif ($Analysis.IsAdmin) { 'No stored result for this app under HKLM\SOFTWARE\Microsoft\IntuneManagementExtension\Win32Apps.' } else { 'The Intune registry keys can only be read as administrator.' })</p>" }
         if ($Analysis.Installed.Count) { & $ap '<h3>Installed programs with a similar name</h3><div class="scroll"><table><tr><th>Name</th><th>Version</th><th>Scope</th><th>Uninstall key</th></tr>'; foreach ($r in $Analysis.Installed) { & $ap "<tr><td>$(Protect-Html $r.Name)</td><td>$(Protect-Html $r.Version)</td><td>$(Protect-Html $r.Scope)</td><td>$(Protect-Html $r.Key)</td></tr>" }; & $ap '</table></div>' }
         & $ap '</section>'
     }
 
+    Add-CheckedSection $h (Get-CheckedList $Analysis $Analysis.Changes)
     if ($Analysis.Coverage.Count) {
-        & $ap '<section><h2>Intune logs checked</h2><div class="scroll"><table><tr><th>Log</th><th>Entries in period</th><th>About this app</th><th>Errors in period</th></tr>'
+        & $ap '<section><h2>Intune logs in detail</h2><div class="scroll"><table><tr><th>Log</th><th>Entries in period</th><th>About this app</th><th>Errors in period</th></tr>'
         foreach ($l in $Analysis.Coverage) { & $ap "<tr><td>$(Protect-Html $l.File)</td><td class=`"n`">$($l.Entries)</td><td class=`"n`">$($l.ForApp)</td><td>$(($l.Errors | ForEach-Object { Protect-Html $_ }) -join '<br>')</td></tr>" }
         & $ap '</table></div></section>'
     }
 
     $ex = ConvertFrom-JsonList "$($s.Policy.InstallEx)" | Select-Object -First 1
-    & $ap "<section><h2>App details</h2><div class=`"scroll`"><table><tr><th>App ID</th><td>$(Protect-Html $s.Id)</td></tr><tr><th>Assignment</th><td>$(Protect-Html $script:IntentNames[$s.Intent])</td></tr><tr><th>Install command</th><td>$(Protect-Html $s.Policy.InstallCommandLine)</td></tr><tr><th>Uninstall command</th><td>$(Protect-Html $s.Policy.UninstallCommandLine)</td></tr><tr><th>Runs as</th><td>$(if ($ex) { if ([int]$ex.RunAs -eq 0) { 'User' } else { 'System' } })</td></tr><tr><th>Max run time</th><td>$(if ($ex) { "$($ex.MaxRunTimeInMinutes) min" })</td></tr>"
+    & $ap "<section><h2>App details</h2><div class=`"scroll`"><table><tr><th>App ID</th><td>$(Protect-Html $s.Id)</td></tr><tr><th>Assignment</th><td>$(Protect-Html (Get-IntentText $s.Policy))</td></tr><tr><th>Install command</th><td>$(Protect-Html $s.Policy.InstallCommandLine)</td></tr><tr><th>Uninstall command</th><td>$(Protect-Html $s.Policy.UninstallCommandLine)</td></tr>$(if ($s.Policy.RepairCommandLine) { "<tr><th>Repair command</th><td>$(Protect-Html $s.Policy.RepairCommandLine)</td></tr>" })<tr><th>Runs as</th><td>$(if ($ex) { if ([int]$ex.RunAs -eq 0) { 'User' } else { 'System' } })</td></tr><tr><th>Max run time</th><td>$(if ($ex) { "$($ex.MaxRunTimeInMinutes) min" })</td></tr>"
     foreach ($d in $Analysis.Related) { & $ap "<tr><th>$(Protect-Html $d.Kind)</th><td>$(Protect-Html $d.Name)<br><span class=`"dim`">$(Protect-Html $d.Id)</span></td></tr>" }
     & $ap '</table></div></section>'
     $raw = @($s.Evidence | Select-Object -Last 250 | ForEach-Object { "$(if ($_.Time) { $_.Time.ToString('MM-dd HH:mm:ss.fff') })  $($_.Source)  $($_.Message.Substring(0, [math]::Min(1200, $_.Message.Length)))" })
-    if ($raw.Count) { & $ap "<section><details><summary>Raw Intune log lines of this app ($($raw.Count))</summary><pre>$(Protect-Html ($raw -join "`n"))</pre></details></section>" }
+    if ($raw.Count) { & $ap "<section><details><summary>Raw $who log lines of this app ($($raw.Count))</summary><pre>$(Protect-Html ($raw -join "`n"))</pre></details></section>" }
     & $ap '</main></body></html>'
     [IO.File]::WriteAllText($Path, $h.ToString(), (New-Object Text.UTF8Encoding $true))
     return $Path
@@ -206,41 +205,41 @@ function New-HtmlReport {
 # SIG # Begin signature block
 # MIIHIwYJKoZIhvcNAQcCoIIHFDCCBxACAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCBm1tFI96hOGlEQ
-# oC6KcbczYessCzPGDgrEt/w6QLwLv6CCBBEwggQNMIICdaADAgECAgkA8Mdw4GBD
-# rBQwDQYJKoZIhvcNAQELBQAwKTEnMCUGA1UEAxMeSW50dW5lIEFwcCBXYXRjaCAo
-# c2VsZi1zaWduZWQpMB4XDTI2MTIxMTE0NDI1NVoXDTMxMTIxMjE0NDI1NVowKTEn
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCDAQnAOJDhU7xPh
+# pTKJ0uShjpIVxqnvTRQ6aHGqNNv4xKCCBBEwggQNMIICdaADAgECAgkA86de/ZMB
+# UgowDQYJKoZIhvcNAQELBQAwKTEnMCUGA1UEAxMeSW50dW5lIEFwcCBXYXRjaCAo
+# c2VsZi1zaWduZWQpMB4XDTI2MTIxMTE3MDcyMFoXDTMxMTIxMjE3MDcyMFowKTEn
 # MCUGA1UEAxMeSW50dW5lIEFwcCBXYXRjaCAoc2VsZi1zaWduZWQpMIIBojANBgkq
-# hkiG9w0BAQEFAAOCAY8AMIIBigKCAYEAx7vRFW3SVmpb6MMMnEbR5qwnjDOu0nRo
-# F5Z6xmpUE8586OPhSVUorzpZMGhIj22RW79oqfrIhXjmKCQ5XkKc9U5SUE3SSjcC
-# 8ZmBuLBeSK4N5ZOqaVrqwJbq5X8McbpMXx7fs44se0wiQGDYQ1yCLOY+E/O/gNdV
-# QFmLs91iQRBrxLnlxjfSRYEfqNHDyy4FtYIi8kW8uclIjI0vn9idJ4KhlSzYSCt8
-# LHfwRVOfkYV0cHIrqxnixgBIHHhFrkIZkJomoLXgS1PrIvKlFh9YZWMuYgE2gYAG
-# xv60PhL88+1bJj8SGLh9ONsZtgLncuX+bI5aUyAVFNxlhU2EtoOqj65n/qE5yXYk
-# x9XH/Es2tvxsnOJ/fZGCXj+54XX153CWWPbjt/3THaKiAYpEleT8TsI7RI8rX0Ll
-# ymW+8F0N79Rw6bHu+Skp+YaCQBH1ZdmO38HAm5ZauERYpgh3gZSSNE/EN7/Tgno0
-# KN0izH6tQt8VIv6l593AhuaQL+4PRfaRAgMBAAGjODA2MAwGA1UdEwEB/wQCMAAw
+# hkiG9w0BAQEFAAOCAY8AMIIBigKCAYEAnfWsf8iN6F9J0zF5qq2vJHa5J8dAGG9A
+# e9+0MkGDaB0RkI5AmHi/i7Dpto8DPMiRneZVGpL0roCejHfc7zzKgxO9dNiY/o2g
+# I8NDlvP7UnacRgAHO1GwRKmCf3uRe+0k8m7Rkbzau8QxHPYMbiOuYmp0CqWAKGLO
+# Mnxy/TGt1cLbVjA5Z+8iF7GsH8O7gtaXvfEuaOnacVfRvJyi0SWR2WZyf7sWlk+V
+# Zop6rGEHhlllVS5aey/Q3muBUOvEy0l2lfBlS29EyMaQnONNaRuWtM5P10AewNud
+# XU7UrUH+Vz5875RnHy44uGExZkjIpiCoyDfNTY797ORLm/Le7jsjRR7iSOBXsY9d
+# xpgN3wc+ug71H+ckeeR49JKUuI7LXvmTFUrHpWJEkHwtSlIbN9jvgMjK6ekG2VIW
+# /tjZ5l5DTSmxLgLJtlqnDUtUtq7pBZ3paQCADHqnslRq5K0mm4mQJs9cr0+D402C
+# L3PiQ2yb8Jbh118loTpme1GHfeKljFF1AgMBAAGjODA2MAwGA1UdEwEB/wQCMAAw
 # DgYDVR0PAQH/BAQDAgeAMBYGA1UdJQEB/wQMMAoGCCsGAQUFBwMDMA0GCSqGSIb3
-# DQEBCwUAA4IBgQBVMf0rjXmuHPZAs8FASCPOBBg5sit3PvwJxlXBwORVZ2LyRAPT
-# ao97YJX7lW3LGtlPB9GXMdvvXWZYW+1LxfbW9gWcNkVNOTBzs7vVmCE1B4s1WnpP
-# 15i4rPG6E0bpMZFGm3P1zkkTZKOZrREc4HESKqM+kEF75Ug1Nkh6QPNfIf6lr+DY
-# QQmHt+jXJaP7PPLqRrus/TDqh7h8i33JH2EFD40+tcWHiaLFKKURaBp89+r5rNFO
-# Bs+AxAGIA+SCDNNORL8jA2w3KsWfwdiV8EFGKYsyxwk3PNHoAv90WmAlMucX1op7
-# X2kGgA8uLgs92iJturiceL/MVnjiEUM96+E/IIn4h3AfwqyeWiq0EoqSQGL86YV+
-# 41UVDPaWxxLeIGVPmbfmqnpDZCSFNpTgHGJ1Sbs01i3opFPtn08jZ52jMfeAn2ks
-# LtscJ1zxkrfJ/oNBILvVvqUeVwqDFhsSKGMVf9o/SsVX+95ZA5aiB/t07xxqWMsP
-# cN2+rWuhQ8ZnLgExggJoMIICZAIBATA2MCkxJzAlBgNVBAMTHkludHVuZSBBcHAg
-# V2F0Y2ggKHNlbGYtc2lnbmVkKQIJAPDHcOBgQ6wUMA0GCWCGSAFlAwQCAQUAoIGE
+# DQEBCwUAA4IBgQCNxtmgOxzaxwNn94VYI65H4+F86Xvu/ql0qqzkx28dkRpAIhb/
+# IepqJHVfUoXhBUOe2+0uLw6c85/rZPyqUMEZUNRyHoYKsBcAs85clu9+4RjW0awt
+# g63rtJ4A/bsyA/xYgshHjGxFTaxBXGcDUCbVtcADCb8EpWq8IeXo1MHWu+deRjS6
+# GoVdr54duNmZhaMXm6+U17n8522uJZRkmiwYomptDwhWM4H0jTzuoVAODjG3C4Z0
+# 30yawIVmXz62LcGCiZgzNrWs20Jds80DstBz26MVKTXvvP0NTo88nVF9buI0gTQV
+# J4BWKMJqBB1EJJCjAEE8E+kwBHGTpqOlZlG2b/1ctXM3GmMypSLIGeAK1s2o+Aps
+# XF7k2sx93iVCf7CJB8+JsGsQlpahflalUhPGeSQjmpRP/Pq7izon/3qO02z81oLb
+# 5JaEEvm4ySaOGgJ/YNKLGwIVVJbffUry/0fcJ80WOXM4bIeeu0+RuqJVCI3i13OJ
+# 3l3RQ+SL32aLSsYxggJoMIICZAIBATA2MCkxJzAlBgNVBAMTHkludHVuZSBBcHAg
+# V2F0Y2ggKHNlbGYtc2lnbmVkKQIJAPOnXv2TAVIKMA0GCWCGSAFlAwQCAQUAoIGE
 # MBgGCisGAQQBgjcCAQwxCjAIoAKAAKECgAAwGQYJKoZIhvcNAQkDMQwGCisGAQQB
 # gjcCAQQwHAYKKwYBBAGCNwIBCzEOMAwGCisGAQQBgjcCARUwLwYJKoZIhvcNAQkE
-# MSIEICWeVTI0UEomDdzOD/wTRMsVZ67/5r8FibA3M9DLKXEpMA0GCSqGSIb3DQEB
-# AQUABIIBgEBQj3spLa9w0aMKGS8zzrM0KWrIEiK3oRtVlOHHHTCXz3/WpY3YD38W
-# HwsLsrIBEnq++RPDkdEht4g/ZVJDjvO0oS0B8VTtdL/81gNnW56ys7b8S6Q6Ot+E
-# NFYtC0unIKDHuldzV3KT5j0hXdQJ88WpIsoOfidlh7O2b9mSjsazHb5syT+AIbrS
-# vL1cYlAfDkZdp8IYC9+4h/ft0NoggeAPdcpaqvVerLWw4ZvnvsZKq3B72MhEQMLB
-# ImDe3du/afQM7juOpZ7avcl5UzlmGznV8ACYa/9HgwH5hpJVjerrBaeyXrd31j4W
-# a2ko33kmZfJALJk/dFa8cE0xx2fvmKpj5gEXkwxeVdVD+njxVhjeVLB6me27cS6v
-# auKMMaGsuHT9eE38UfHdWw5RNtXwBknoawNSqZ5AjQGAtSy1Zzk2N20opx65B8Qc
-# 4ykzX4QPJ0AVhHh4PSHvg12QfL+CO680kSBStq/ql/cgZffZapVnDA0wSWgAEldR
-# XC1684gDLQ==
+# MSIEICpJmECc/enPgNFOo0srFXGoYMQHqyBE5XbxeJDxynMpMA0GCSqGSIb3DQEB
+# AQUABIIBgJwUv5FGe8kY6hlQWCsg9XN52hEukEKzJSd4sqvzLmd9zceNRFF/DuGM
+# NTBHGnhVxlwYMJzJNm5+Zhs+4/p7o1yH7uqwBrhShpvR9NiSMozBldjY+ERH24CX
+# 2iZcmU3VL2bNhzX1KRFO+C9aMJeWsA5xcS8166FH13Xps6l5KTrFqc80MaAy3EFf
+# lb1RvNWEJ7dge3E4SjlFF/7FQVv3wSxMWllW2ZUtOe2ECk1Tehtm9ZfU1epVG8Fr
+# xWK3YUJYJoYXmLvOaUqSd8ticw0Zg6tc4BapGt8IMaNnvlUbbI7/emrXAegZRKEw
+# KENxc0AvoUD67TtIBNltGfSgr/GOklRZhUQtfHhXKOyQUKlhUaJLeYvf0x7yqo08
+# f+/bFLgZiYNRQvJPKqR93enfQQt5XtLuOUpdtszePDjFrMpoUQScalYNRTU+Cigq
+# B1YYZvyRrqW5xfyWUUEZFdEP/5ggOwbC0JIWl/YU9/8qi5vKy1jHcx6SnUe28Zs4
+# 1KRwe7fyxA==
 # SIG # End signature block

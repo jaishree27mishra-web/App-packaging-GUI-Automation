@@ -80,10 +80,16 @@ function Initialize-Database {
             & $sql 'CREATE TABLE IF NOT EXISTS App (AppKey TEXT PRIMARY KEY, Name TEXT NOT NULL, FirstTest TEXT NOT NULL, LastTest TEXT NOT NULL, Passed INTEGER NOT NULL DEFAULT 0, Failed INTEGER NOT NULL DEFAULT 0)'
             & $sql 'CREATE TABLE IF NOT EXISTS Issue (Id INTEGER PRIMARY KEY, AppKey TEXT NOT NULL, Fingerprint TEXT NOT NULL, Stage TEXT NOT NULL, Code TEXT NOT NULL, Title TEXT NOT NULL, Detail TEXT NOT NULL, IsSpecific INTEGER NOT NULL, IsTransient INTEGER NOT NULL, Seen INTEGER NOT NULL, FirstSeen TEXT NOT NULL, LastSeen TEXT NOT NULL, Settings TEXT NOT NULL, FixedOn TEXT NOT NULL DEFAULT '''', FixFound TEXT NOT NULL DEFAULT '''', MyNote TEXT NOT NULL DEFAULT '''', Articles TEXT NOT NULL DEFAULT '''', UNIQUE (AppKey, Fingerprint))'
             & $sql 'CREATE TABLE IF NOT EXISTS Attempt (AttemptKey TEXT PRIMARY KEY, AppKey TEXT NOT NULL, Started TEXT NOT NULL, Result TEXT NOT NULL, IssueId INTEGER NOT NULL DEFAULT 0)'
-            & $sql 'INSERT OR IGNORE INTO Info VALUES (''SchemaVersion'', ''1''), (''Computer'', ?), (''Created'', ?)' $env:COMPUTERNAME (Get-Date).ToString('yyyy-MM-dd HH:mm:ss')
+            # Version 2 adds the ratings of solutions and the test record. Old tables and rows stay as they are.
+            & $sql 'CREATE TABLE IF NOT EXISTS Vote (Id INTEGER PRIMARY KEY, AppKey TEXT NOT NULL, Fingerprint TEXT NOT NULL, Result TEXT NOT NULL, Steps TEXT NOT NULL, Voted TEXT NOT NULL)'
+            & $sql 'CREATE TABLE IF NOT EXISTS TestRun (AttemptKey TEXT PRIMARY KEY, AppKey TEXT NOT NULL, Name TEXT NOT NULL, Version TEXT NOT NULL DEFAULT '''', Started TEXT NOT NULL, Computer TEXT NOT NULL, Result TEXT NOT NULL, ExitCode TEXT NOT NULL DEFAULT '''', Minutes TEXT NOT NULL DEFAULT '''', Findings TEXT NOT NULL DEFAULT '''', Note TEXT NOT NULL DEFAULT '''', Stage TEXT NOT NULL DEFAULT '''', Headline TEXT NOT NULL DEFAULT '''')'
+            & $sql 'CREATE INDEX IF NOT EXISTS VoteFingerprint ON Vote (Fingerprint)'
+            & $sql 'INSERT OR IGNORE INTO Info VALUES (''SchemaVersion'', ''2''), (''Computer'', ?), (''Created'', ?)' $env:COMPUTERNAME (Get-Date).ToString('yyyy-MM-dd HH:mm:ss')
+            & $sql 'UPDATE Info SET Value = ''2'' WHERE Name = ''SchemaVersion'' AND Value = ''1'''
             # Clean up: an error that was seen only once, has no fix and no note is noise after 90 days.
             & $sql 'DELETE FROM Issue WHERE Seen < 2 AND FixFound = '''' AND MyNote = '''' AND LastSeen < ?' (Get-Date).AddDays(-90).ToString('yyyy-MM-dd HH:mm:ss')
             & $sql 'DELETE FROM Attempt WHERE Started < ?' (Get-Date).AddDays(-365).ToString('yyyy-MM-dd HH:mm:ss')
+            & $sql 'DELETE FROM TestRun WHERE Started < ? AND Note = ''''' (Get-Date).AddDays(-365).ToString('yyyy-MM-dd HH:mm:ss')
         }
         try { Invoke-Db $schema | Out-Null }
         catch {
@@ -190,11 +196,19 @@ function Save-TestResult {
     $sig = if ($v.Status -eq 'FAILED') { Get-IssueSignature $Analysis } else { $null }
     if ($v.Status -eq 'FAILED' -and -not $sig) { return '' }
     $st = $Analysis.State; $key = Get-AppKey $st.Name; $start = $v.From.ToString('yyyy-MM-dd HH:mm:ss'); $attempt = "$($st.Id)|$start"; $set = Get-AppSetting $Analysis; $json = $set | ConvertTo-Json -Compress
+    # One line of the test record: app, version, date, computer, result, exit code, time and package check.
+    $a = if ($st.Attempts.Count) { $st.Attempts[$st.Attempts.Count - 1] } else { $null }; $run = if ($a -and $a.Runs.Count) { $a.Runs[$a.Runs.Count - 1] } else { $null }
+    $min = if ($run -and $run.ExitTime -and $a.Start) { [string][math]::Round(($run.ExitTime - $a.Start).TotalMinutes, 1) } elseif ($v.To -and $v.From) { [string][math]::Round(($v.To - $v.From).TotalMinutes, 1) } else { '' }
+    $exit = if ($run -and $null -ne $run.ExitCode) { "$($run.ExitCode)" } elseif ($v.Code) { "$($v.Code.Display)" } else { '' }
+    $finds = if ($Analysis.PSObject.Properties['Check'] -and $Analysis.Check) { "Package check: $($Analysis.Check.Answer) ($($Analysis.Check.High) serious, $($Analysis.Check.Medium) other, $($Analysis.Check.NotChecked) not checked)" } else { '' }
+    $runRow = @($attempt, $key, $st.Name, (Get-TestVersion $Analysis), $start, $env:COMPUTERNAME, $v.Status, $exit, $min, $finds, $v.Stage, (Protect-Text "$($v.Headline)" $script:DbWords -KeepId))
     $links = ''; if ($Analysis.Web -and $Analysis.Web.Articles.Count) { $links = ConvertTo-Json -Compress -InputObject @($Analysis.Web.Articles | Select-Object -First 3 | ForEach-Object { [ordered]@{ Title = $_.Title; Url = $_.Url; Source = $_.Source; Tier = $_.Tier } }) }
     try {
         return (Invoke-Db {
                 param($sql)
                 $had = & $sql 'SELECT Result, IssueId FROM Attempt WHERE AttemptKey = ?' $attempt
+                & $sql 'INSERT OR IGNORE INTO TestRun (AttemptKey, AppKey, Name, Version, Started, Computer, Result, ExitCode, Minutes, Findings, Stage, Headline) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)' @runRow
+                if ($runRow[9]) { & $sql 'UPDATE TestRun SET Findings = ? WHERE AttemptKey = ? AND Findings = ''''' $runRow[9] $attempt }
                 if ($had) { if ($links) { & $sql 'UPDATE Issue SET Articles = ? WHERE Id = ?' $links $had.IssueId }; return 'This attempt is already in the database.' }
                 & $sql 'INSERT OR IGNORE INTO App (AppKey, Name, FirstTest, LastTest) VALUES (?, ?, ?, ?)' $key $st.Name $start $start
                 if ($sig) {
@@ -254,41 +268,41 @@ function Write-DatabaseList {
 # SIG # Begin signature block
 # MIIHIwYJKoZIhvcNAQcCoIIHFDCCBxACAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCAf/WPH3xKjy7at
-# fAiDtAPH2hhKfym5u7IjeySB3aCwvqCCBBEwggQNMIICdaADAgECAgkA8Mdw4GBD
-# rBQwDQYJKoZIhvcNAQELBQAwKTEnMCUGA1UEAxMeSW50dW5lIEFwcCBXYXRjaCAo
-# c2VsZi1zaWduZWQpMB4XDTI2MTIxMTE0NDI1NVoXDTMxMTIxMjE0NDI1NVowKTEn
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCCwIBAxm9agFBi7
+# Yl2P6dFDDNKAuNZBsUByOG7TI79K7KCCBBEwggQNMIICdaADAgECAgkA86de/ZMB
+# UgowDQYJKoZIhvcNAQELBQAwKTEnMCUGA1UEAxMeSW50dW5lIEFwcCBXYXRjaCAo
+# c2VsZi1zaWduZWQpMB4XDTI2MTIxMTE3MDcyMFoXDTMxMTIxMjE3MDcyMFowKTEn
 # MCUGA1UEAxMeSW50dW5lIEFwcCBXYXRjaCAoc2VsZi1zaWduZWQpMIIBojANBgkq
-# hkiG9w0BAQEFAAOCAY8AMIIBigKCAYEAx7vRFW3SVmpb6MMMnEbR5qwnjDOu0nRo
-# F5Z6xmpUE8586OPhSVUorzpZMGhIj22RW79oqfrIhXjmKCQ5XkKc9U5SUE3SSjcC
-# 8ZmBuLBeSK4N5ZOqaVrqwJbq5X8McbpMXx7fs44se0wiQGDYQ1yCLOY+E/O/gNdV
-# QFmLs91iQRBrxLnlxjfSRYEfqNHDyy4FtYIi8kW8uclIjI0vn9idJ4KhlSzYSCt8
-# LHfwRVOfkYV0cHIrqxnixgBIHHhFrkIZkJomoLXgS1PrIvKlFh9YZWMuYgE2gYAG
-# xv60PhL88+1bJj8SGLh9ONsZtgLncuX+bI5aUyAVFNxlhU2EtoOqj65n/qE5yXYk
-# x9XH/Es2tvxsnOJ/fZGCXj+54XX153CWWPbjt/3THaKiAYpEleT8TsI7RI8rX0Ll
-# ymW+8F0N79Rw6bHu+Skp+YaCQBH1ZdmO38HAm5ZauERYpgh3gZSSNE/EN7/Tgno0
-# KN0izH6tQt8VIv6l593AhuaQL+4PRfaRAgMBAAGjODA2MAwGA1UdEwEB/wQCMAAw
+# hkiG9w0BAQEFAAOCAY8AMIIBigKCAYEAnfWsf8iN6F9J0zF5qq2vJHa5J8dAGG9A
+# e9+0MkGDaB0RkI5AmHi/i7Dpto8DPMiRneZVGpL0roCejHfc7zzKgxO9dNiY/o2g
+# I8NDlvP7UnacRgAHO1GwRKmCf3uRe+0k8m7Rkbzau8QxHPYMbiOuYmp0CqWAKGLO
+# Mnxy/TGt1cLbVjA5Z+8iF7GsH8O7gtaXvfEuaOnacVfRvJyi0SWR2WZyf7sWlk+V
+# Zop6rGEHhlllVS5aey/Q3muBUOvEy0l2lfBlS29EyMaQnONNaRuWtM5P10AewNud
+# XU7UrUH+Vz5875RnHy44uGExZkjIpiCoyDfNTY797ORLm/Le7jsjRR7iSOBXsY9d
+# xpgN3wc+ug71H+ckeeR49JKUuI7LXvmTFUrHpWJEkHwtSlIbN9jvgMjK6ekG2VIW
+# /tjZ5l5DTSmxLgLJtlqnDUtUtq7pBZ3paQCADHqnslRq5K0mm4mQJs9cr0+D402C
+# L3PiQ2yb8Jbh118loTpme1GHfeKljFF1AgMBAAGjODA2MAwGA1UdEwEB/wQCMAAw
 # DgYDVR0PAQH/BAQDAgeAMBYGA1UdJQEB/wQMMAoGCCsGAQUFBwMDMA0GCSqGSIb3
-# DQEBCwUAA4IBgQBVMf0rjXmuHPZAs8FASCPOBBg5sit3PvwJxlXBwORVZ2LyRAPT
-# ao97YJX7lW3LGtlPB9GXMdvvXWZYW+1LxfbW9gWcNkVNOTBzs7vVmCE1B4s1WnpP
-# 15i4rPG6E0bpMZFGm3P1zkkTZKOZrREc4HESKqM+kEF75Ug1Nkh6QPNfIf6lr+DY
-# QQmHt+jXJaP7PPLqRrus/TDqh7h8i33JH2EFD40+tcWHiaLFKKURaBp89+r5rNFO
-# Bs+AxAGIA+SCDNNORL8jA2w3KsWfwdiV8EFGKYsyxwk3PNHoAv90WmAlMucX1op7
-# X2kGgA8uLgs92iJturiceL/MVnjiEUM96+E/IIn4h3AfwqyeWiq0EoqSQGL86YV+
-# 41UVDPaWxxLeIGVPmbfmqnpDZCSFNpTgHGJ1Sbs01i3opFPtn08jZ52jMfeAn2ks
-# LtscJ1zxkrfJ/oNBILvVvqUeVwqDFhsSKGMVf9o/SsVX+95ZA5aiB/t07xxqWMsP
-# cN2+rWuhQ8ZnLgExggJoMIICZAIBATA2MCkxJzAlBgNVBAMTHkludHVuZSBBcHAg
-# V2F0Y2ggKHNlbGYtc2lnbmVkKQIJAPDHcOBgQ6wUMA0GCWCGSAFlAwQCAQUAoIGE
+# DQEBCwUAA4IBgQCNxtmgOxzaxwNn94VYI65H4+F86Xvu/ql0qqzkx28dkRpAIhb/
+# IepqJHVfUoXhBUOe2+0uLw6c85/rZPyqUMEZUNRyHoYKsBcAs85clu9+4RjW0awt
+# g63rtJ4A/bsyA/xYgshHjGxFTaxBXGcDUCbVtcADCb8EpWq8IeXo1MHWu+deRjS6
+# GoVdr54duNmZhaMXm6+U17n8522uJZRkmiwYomptDwhWM4H0jTzuoVAODjG3C4Z0
+# 30yawIVmXz62LcGCiZgzNrWs20Jds80DstBz26MVKTXvvP0NTo88nVF9buI0gTQV
+# J4BWKMJqBB1EJJCjAEE8E+kwBHGTpqOlZlG2b/1ctXM3GmMypSLIGeAK1s2o+Aps
+# XF7k2sx93iVCf7CJB8+JsGsQlpahflalUhPGeSQjmpRP/Pq7izon/3qO02z81oLb
+# 5JaEEvm4ySaOGgJ/YNKLGwIVVJbffUry/0fcJ80WOXM4bIeeu0+RuqJVCI3i13OJ
+# 3l3RQ+SL32aLSsYxggJoMIICZAIBATA2MCkxJzAlBgNVBAMTHkludHVuZSBBcHAg
+# V2F0Y2ggKHNlbGYtc2lnbmVkKQIJAPOnXv2TAVIKMA0GCWCGSAFlAwQCAQUAoIGE
 # MBgGCisGAQQBgjcCAQwxCjAIoAKAAKECgAAwGQYJKoZIhvcNAQkDMQwGCisGAQQB
 # gjcCAQQwHAYKKwYBBAGCNwIBCzEOMAwGCisGAQQBgjcCARUwLwYJKoZIhvcNAQkE
-# MSIEIOp6fRBGcj8Bt+OTbrpDxAMNViT/S6KdKavO0YhUcOSSMA0GCSqGSIb3DQEB
-# AQUABIIBgJ+o3O6FdS312XY0b1c91b+tAJ+mxv0EJdJV5jJYQXzZSQ5hckEx0QKc
-# l50M/Drjf1EuqPguQyojORyR4aWCoMgC1dt6kD9pwDyr/Sfcof6ff1DPm7Z60RW9
-# 3hsLWnpWMQgKS2BHu4tZTdxmmv6+lNUvybrU+R7xSsCUPgNB4NmyKyhrDlhBYryh
-# DL0eSgNfF40CWgfQUi7PsjkOuT/7id2KPBWgc42ONcCgb2ssR1/5QxiXBoOMfRtJ
-# sKU2Ws4+cASLQJHMJ9X/83hsWmS+0tPjp9XyydFpec6xTssN9iB4zy6DD5K9FpqK
-# gPcdAX2SauSQUcuVKpIyoiwUbV7mAOjo7iaBlFQIa7Kh3Jv3qXwDkzZdoOfdJbMX
-# 7iHLrTq6HTURvVpiiQ3sc9zYWPpctmweOBPn4VdE3YyoNFdHsudabanA9Wspw+DP
-# qnWsRaj1V3GZDmtaIqD8e6QdvXXKwjZWBqf9rAZ/D9bvYQrM5ebU03b6CEZyNTVY
-# WHKYtVosjQ==
+# MSIEILhuY4/PQhnOKpUf4LQzJmQJo9dBGWaOyU15wCOJcVyxMA0GCSqGSIb3DQEB
+# AQUABIIBgCntXMkWJTkGmsIcEGpn4tJKOvE+JwNAUb4nLuk1fRTyk2BOcQ5CElgY
+# 3DMZPWQFALHWiq89u2aPlETsSgEb7o1ivo2zNwIKmJ0arompGeFeKOjfPLkHHKRI
+# 6yHgzLvXa6n1EbxZz7DGsRqeU7SJr3Z7N8JQ/9mSt7aafltLCUE0MaALS9bS6I8S
+# 65QlUW/sL7Kx6t8VnhuQszgXoMDg5Vdm0txbeFDNKqmlB0ovxcbGr6er6Clvacx0
+# qe7Pjj7S4ou5Sl9UlL8lPZBD0E1JQ+I8IFZKvhKxQPfQixtZsyt9yZ6l2rl+qQAm
+# 5b6wuHzTPLlrixFt+/c6b88XEdUfV5ELOmt4VrdaUFODmpfBDxqpsGNLPllCXnWm
+# rZoomAYsbnrR0fjj5tjMXkC2o/B0ydxbFGZWIpK0kv44E6YYSs/uC50oLbi2vdZP
+# MZAeiHXMcw1QUhz8A242GskL+qjUBw4a4qr1TX5FiExz1/ZjRh5ch/iwpNRfAOIU
+# qVziGaHVNQ==
 # SIG # End signature block

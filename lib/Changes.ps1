@@ -236,7 +236,7 @@ function Get-Installation {
                 $end = $a.End; if (-not $end -and $run) { $end = $run.ExitTime }; if (-not $end -and $n -lt $st.Attempts.Count) { $end = $st.Attempts[$n].Start }
                 $ex = ConvertFrom-JsonList "$($st.Policy.InstallEx)" | Select-Object -First 1
                 [pscustomobject]@{ Id = $st.Id.ToLowerInvariant(); Name = $st.Name; Kind = 'Win32'; Action = $(if ($st.Intent -eq 4) { 'Uninstall' } else { 'Install' }); Start = $a.Start; End = $end; From = $a.Start.AddSeconds(-2); To = $null
-                    ExitCode = $(if ($run -and $null -ne $run.ExitCode) { "$($run.ExitCode)" } else { '' }); Context = $(if ($ex -and [int]$ex.RunAs -eq 0) { 'User' } else { 'System' }); Limit = $a.TimeoutMinutes }
+                    ExitCode = $(if ($run -and $null -ne $run.ExitCode) { "$($run.ExitCode)" } else { '' }); Context = $(if ($ex -and [int]$ex.RunAs -eq 0) { 'User' } else { 'System' }); Limit = $a.TimeoutMinutes; Repair = $a.Action -eq 'Repair' }
             }
         }
         foreach ($row in $Live.Rows.Values) {
@@ -315,7 +315,7 @@ function New-ChangeRecord {
     $programs = @(Get-ProgramDetail $items)
     $action = $What.Action
     if (-not $action) { $gone = @($items | Where-Object { $_.Group -eq 'System' -and $_.Kind -eq 'Installed program' -and $_.State -eq 'Removed' }); $action = if ($gone.Count -and -not $programs.Count) { 'Uninstall' } else { 'Install' } }
-    return [pscustomobject]@{ Id = $What.Id; Name = $What.Name; Kind = $What.Kind; Action = $action; Start = $What.Start; End = $What.End; From = $What.From; To = $What.To; ExitCode = "$($What.ExitCode)"; Context = $What.Context; Limit = $What.Limit
+    return [pscustomobject]@{ Id = $What.Id; Name = $What.Name; Kind = $What.Kind; Action = $action; Start = $What.Start; End = $What.End; From = $What.From; To = $What.To; ExitCode = "$($What.ExitCode)"; Context = $What.Context; Limit = $What.Limit; Repair = [bool]$What.Repair
         Live = $Files.Live; Complete = $Files.Complete; Before = [bool]$regBefore; Admin = (Test-Admin); Programs = $programs; Items = $items; File = '' }
 }
 
@@ -421,41 +421,41 @@ function Get-NameId {
 # SIG # Begin signature block
 # MIIHIwYJKoZIhvcNAQcCoIIHFDCCBxACAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCDcfr5ksRvHbsCa
-# LMgm+CQgbxwi0XHM+FAly6PRPGVkGKCCBBEwggQNMIICdaADAgECAgkA8Mdw4GBD
-# rBQwDQYJKoZIhvcNAQELBQAwKTEnMCUGA1UEAxMeSW50dW5lIEFwcCBXYXRjaCAo
-# c2VsZi1zaWduZWQpMB4XDTI2MTIxMTE0NDI1NVoXDTMxMTIxMjE0NDI1NVowKTEn
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCDljVOafPOA7STJ
+# FfnuL4JP6dhYU4v3zhwriHve6F4OSqCCBBEwggQNMIICdaADAgECAgkA86de/ZMB
+# UgowDQYJKoZIhvcNAQELBQAwKTEnMCUGA1UEAxMeSW50dW5lIEFwcCBXYXRjaCAo
+# c2VsZi1zaWduZWQpMB4XDTI2MTIxMTE3MDcyMFoXDTMxMTIxMjE3MDcyMFowKTEn
 # MCUGA1UEAxMeSW50dW5lIEFwcCBXYXRjaCAoc2VsZi1zaWduZWQpMIIBojANBgkq
-# hkiG9w0BAQEFAAOCAY8AMIIBigKCAYEAx7vRFW3SVmpb6MMMnEbR5qwnjDOu0nRo
-# F5Z6xmpUE8586OPhSVUorzpZMGhIj22RW79oqfrIhXjmKCQ5XkKc9U5SUE3SSjcC
-# 8ZmBuLBeSK4N5ZOqaVrqwJbq5X8McbpMXx7fs44se0wiQGDYQ1yCLOY+E/O/gNdV
-# QFmLs91iQRBrxLnlxjfSRYEfqNHDyy4FtYIi8kW8uclIjI0vn9idJ4KhlSzYSCt8
-# LHfwRVOfkYV0cHIrqxnixgBIHHhFrkIZkJomoLXgS1PrIvKlFh9YZWMuYgE2gYAG
-# xv60PhL88+1bJj8SGLh9ONsZtgLncuX+bI5aUyAVFNxlhU2EtoOqj65n/qE5yXYk
-# x9XH/Es2tvxsnOJ/fZGCXj+54XX153CWWPbjt/3THaKiAYpEleT8TsI7RI8rX0Ll
-# ymW+8F0N79Rw6bHu+Skp+YaCQBH1ZdmO38HAm5ZauERYpgh3gZSSNE/EN7/Tgno0
-# KN0izH6tQt8VIv6l593AhuaQL+4PRfaRAgMBAAGjODA2MAwGA1UdEwEB/wQCMAAw
+# hkiG9w0BAQEFAAOCAY8AMIIBigKCAYEAnfWsf8iN6F9J0zF5qq2vJHa5J8dAGG9A
+# e9+0MkGDaB0RkI5AmHi/i7Dpto8DPMiRneZVGpL0roCejHfc7zzKgxO9dNiY/o2g
+# I8NDlvP7UnacRgAHO1GwRKmCf3uRe+0k8m7Rkbzau8QxHPYMbiOuYmp0CqWAKGLO
+# Mnxy/TGt1cLbVjA5Z+8iF7GsH8O7gtaXvfEuaOnacVfRvJyi0SWR2WZyf7sWlk+V
+# Zop6rGEHhlllVS5aey/Q3muBUOvEy0l2lfBlS29EyMaQnONNaRuWtM5P10AewNud
+# XU7UrUH+Vz5875RnHy44uGExZkjIpiCoyDfNTY797ORLm/Le7jsjRR7iSOBXsY9d
+# xpgN3wc+ug71H+ckeeR49JKUuI7LXvmTFUrHpWJEkHwtSlIbN9jvgMjK6ekG2VIW
+# /tjZ5l5DTSmxLgLJtlqnDUtUtq7pBZ3paQCADHqnslRq5K0mm4mQJs9cr0+D402C
+# L3PiQ2yb8Jbh118loTpme1GHfeKljFF1AgMBAAGjODA2MAwGA1UdEwEB/wQCMAAw
 # DgYDVR0PAQH/BAQDAgeAMBYGA1UdJQEB/wQMMAoGCCsGAQUFBwMDMA0GCSqGSIb3
-# DQEBCwUAA4IBgQBVMf0rjXmuHPZAs8FASCPOBBg5sit3PvwJxlXBwORVZ2LyRAPT
-# ao97YJX7lW3LGtlPB9GXMdvvXWZYW+1LxfbW9gWcNkVNOTBzs7vVmCE1B4s1WnpP
-# 15i4rPG6E0bpMZFGm3P1zkkTZKOZrREc4HESKqM+kEF75Ug1Nkh6QPNfIf6lr+DY
-# QQmHt+jXJaP7PPLqRrus/TDqh7h8i33JH2EFD40+tcWHiaLFKKURaBp89+r5rNFO
-# Bs+AxAGIA+SCDNNORL8jA2w3KsWfwdiV8EFGKYsyxwk3PNHoAv90WmAlMucX1op7
-# X2kGgA8uLgs92iJturiceL/MVnjiEUM96+E/IIn4h3AfwqyeWiq0EoqSQGL86YV+
-# 41UVDPaWxxLeIGVPmbfmqnpDZCSFNpTgHGJ1Sbs01i3opFPtn08jZ52jMfeAn2ks
-# LtscJ1zxkrfJ/oNBILvVvqUeVwqDFhsSKGMVf9o/SsVX+95ZA5aiB/t07xxqWMsP
-# cN2+rWuhQ8ZnLgExggJoMIICZAIBATA2MCkxJzAlBgNVBAMTHkludHVuZSBBcHAg
-# V2F0Y2ggKHNlbGYtc2lnbmVkKQIJAPDHcOBgQ6wUMA0GCWCGSAFlAwQCAQUAoIGE
+# DQEBCwUAA4IBgQCNxtmgOxzaxwNn94VYI65H4+F86Xvu/ql0qqzkx28dkRpAIhb/
+# IepqJHVfUoXhBUOe2+0uLw6c85/rZPyqUMEZUNRyHoYKsBcAs85clu9+4RjW0awt
+# g63rtJ4A/bsyA/xYgshHjGxFTaxBXGcDUCbVtcADCb8EpWq8IeXo1MHWu+deRjS6
+# GoVdr54duNmZhaMXm6+U17n8522uJZRkmiwYomptDwhWM4H0jTzuoVAODjG3C4Z0
+# 30yawIVmXz62LcGCiZgzNrWs20Jds80DstBz26MVKTXvvP0NTo88nVF9buI0gTQV
+# J4BWKMJqBB1EJJCjAEE8E+kwBHGTpqOlZlG2b/1ctXM3GmMypSLIGeAK1s2o+Aps
+# XF7k2sx93iVCf7CJB8+JsGsQlpahflalUhPGeSQjmpRP/Pq7izon/3qO02z81oLb
+# 5JaEEvm4ySaOGgJ/YNKLGwIVVJbffUry/0fcJ80WOXM4bIeeu0+RuqJVCI3i13OJ
+# 3l3RQ+SL32aLSsYxggJoMIICZAIBATA2MCkxJzAlBgNVBAMTHkludHVuZSBBcHAg
+# V2F0Y2ggKHNlbGYtc2lnbmVkKQIJAPOnXv2TAVIKMA0GCWCGSAFlAwQCAQUAoIGE
 # MBgGCisGAQQBgjcCAQwxCjAIoAKAAKECgAAwGQYJKoZIhvcNAQkDMQwGCisGAQQB
 # gjcCAQQwHAYKKwYBBAGCNwIBCzEOMAwGCisGAQQBgjcCARUwLwYJKoZIhvcNAQkE
-# MSIEIKW3Ior5L//U5fdsItq/ZY6F7qMVilDIV3lrNlgrq2E5MA0GCSqGSIb3DQEB
-# AQUABIIBgC87lsqEkf+Y/MSPvz7vtG7OO24kG53kJD5lRE5VuTyBKyqAGCIJZt8n
-# Sm10WCPgawq1pKubtUxLv9z7TXjLLsei/ctxRvgA3IGe9f7FyRb9tUvMwre/g4y7
-# NYOlAcP4//hDgzMWmykyZraaAdC+Xinsivm1UO4thOZsNEREidT4VozlbS4WUH8a
-# feWnppFeTF/7yxmQosF2WMZPwhzwafuq8sip3GY/ZMT49D5CY9OhpJ1vCCPnWhZz
-# MYvKY/gPmDKVDsd7bjPO23x8HI8Menrw/JvolcIb358JvwdRXB7sQo9oUZ6dBG0q
-# hSfUzKQXxifEE40werdHUViDo2TP8zDaBV7K3FvZ9EN7HGYXvYSGgmMlFJeufGQX
-# yh4FNestfiqASJSoiK6VsEviu+6Je5ymLcIfgFc5h7I17/oAgqz8QVxqfptKgoUZ
-# QSQn9GHhRHUcMHSFN3lz2Zf8IC1SvSr2yCiNp4WRsmIJnh5nPgSlgjCpwAyRbUR1
-# jwIPjmWgMQ==
+# MSIEIEUBmTW2QO2tUsLyl8PIb2SGH7XhyP3zEVCYtNMx87p9MA0GCSqGSIb3DQEB
+# AQUABIIBgCZIxS5sEId5VsXpytNxbl/P3zkwPilE56c5jbAtZWH/V/lslt8SSE0B
+# YG5DAosAELCzf1buNjxtd1kVq1I0AGceVZb0p3VeHMbmYzXyop8lH4mmQjg5rKqK
+# DfbwnyKyjt0Vol5O9/Ilb6CtycDYGPkBkg1LFuVYo5SrSHpQyotZv8Qg2AzcAy03
+# oRawIn9RGq/zu80jZLDl5gUvQa3c6R5fM17NBRtei0CvPuNr3F0n/T8Y4Vu7+DmD
+# HKsQaG0XaUcT0rVWCC/2JaYoE6Tcq2UChPvmaICfVg8cgXVFdpy02AGbfV00ur7T
+# kiG963bSY5mfzrzSbdtoGtKkQUMaBwp4kMN5QOS/BSKFzewVaEi7Qw538q9AlYwu
+# zLSNAuregftRm4m3vMTcSdebQgdHSP+YRjESXFyS7PWBpcKpgCa6mRIw7RMWKk+t
+# 37+arrS1J5N8IrhiD/K+i5zmP9vtVsy2G4b2aqpW0ABttMrKHyXfawCBrAxZZEtE
+# 26JEfnP8rg==
 # SIG # End signature block

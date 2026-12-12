@@ -27,16 +27,46 @@ Double-click one of these files:
 
 The window is made with WPF, which is part of Windows. Nothing is installed. It follows the light or dark mode of Windows.
 
-- **Left:** every app that Intune downloaded, installed or removed in the last days. The newest is at the top, running apps have a moving dot.
+- **Left:** every app that Intune or Configuration Manager installed, repaired or removed in the last days. The newest is at the top, running apps have a moving dot.
 - **Find an app:** one word is enough, the list gets shorter while you type. Click the right app. See [Finding an app](#finding-an-app)
-- **Result:** why the app failed or succeeded, what to do, the suspected file, articles and your own notes
+- **Result:** why the app failed or succeeded, what to do, the suspected file, the package check and your own notes
 - **Timeline:** what Intune did, newest first
-- **Changes:** files, registry keys, services and tasks of this installation, and what to check before production
-- **Report:** saves the full report and opens it in the browser
+- **Changes:** files, DLLs, registry keys, services and tasks of this installation, and what to check before production. Below it **What was checked**: every log, event log, registry key and folder the tool looked at, with the number of hits. If nothing was installed, it says why
+- **Logs & solution:** the cause, the steps with a source for every step, the logs that were read, the decisive log lines, the articles and the AI opinion. See [Logs & solution](#logs--solution)
+- **Download logs:** saves all logs and information about this app in a new folder on the desktop and opens it. See [Download logs](#download-logs)
 - **Ask AI:** for a failed app. The menu **...** > **AI help** sets up the local AI or Copilot
-- **Menu ...:** known errors, track own setup, AI help, reports folder, feedback, notifications on or off
+- **Menu ...:** known errors, device overview, test record, open copied logs, self-check, track own setup, AI help, reports folder, feedback, notifications on or off
 
 When an app starts and no other app is open, the window opens it by itself. Keys: Ctrl+F = search, Esc = clear the search, F5 = analyse again.
+
+### Download logs
+
+The button works for every app, also while it is still installing. The folder is called `<app name>_logs_<date>-<time>`.
+
+| In the folder | Content |
+| --- | --- |
+| `Report.html` | The full report: result, reason, what to do, logs & solution, package check, timeline, events, registry status, app details |
+| `Logs and solution.txt` | The content of the tab Logs & solution and the package check as text |
+| `Tool errors.log` | Errors of the tool itself, if there were any. Without passwords and with masked names |
+| `Information.txt` | App, result, computer, Windows and Intune agent version, and what could not be read |
+| `Intune logs` | All logs of the Intune Management Extension of the last days (`-LookbackDays`, normally 7) |
+| `Configuration Manager logs` | Only for apps of Configuration Manager: the lines about this app from `AppEnforce.log`, `AppDiscovery.log` and `AppIntentEval.log`. Passwords in install commands are hidden |
+| `Installer logs` | MSI, PSADT and other installer logs of this app |
+| `Event logs` | Device Management, Application, System, AppLocker, App Control, Defender and AppX as `.evtx`, and the events around the installation for Excel |
+| `Installed programs.csv` | All installed programs with version |
+| `..._changes.html` and `.csv` | Everything the installation changed, if the tool recorded it |
+
+Start the tool as administrator to get everything. Another folder instead of the desktop: `-LogFolder D:\Logs`.
+The files contain names of computers, users and apps, and install commands. Read them before you give them to others.
+
+### Apps of Configuration Manager
+
+On co-managed devices the Company Portal also shows apps of Configuration Manager (SCCM). In the app details it says **Management Service: Configuration Manager**.
+The Intune logs contain nothing about them, so the tool reads `C:\Windows\CCM\Logs\AppEnforce.log` for these apps: installation, repair and uninstallation, exit code and detection.
+
+- **Repair** in the Company Portal only runs the repair command of the app. It does not install the app again. The result shows this command.
+- An app of Configuration Manager appears when its installer starts. The download before that, requirements, and the rules of the detection method are not shown.
+- Classic packages and task sequences are not in the list.
 
 ### Windows notifications
 
@@ -95,7 +125,7 @@ While an installer runs, you see how many files it has written so far.
 
 With one window, the tool keeps watching the other apps while you look at one, and tells you when one of them changes.
 
-"Seen in" shows where the information comes from: Log (Intune logs), Event (Event Viewer), Reg (registry).
+"Seen in" shows where the information comes from: Log (Intune logs), SCCM (Configuration Manager log), Event (Event Viewer), Reg (registry).
 MSIX line-of-business apps and Microsoft 365 Apps are not in the list, because other parts of Windows install them.
 
 ### Without administrator rights
@@ -177,11 +207,51 @@ Copilot or the local AI gets these facts and explains them, also when articles f
 
 Good to know: Windows writes the Application Popup event only when it shows the message. Some installers suppress it. Then only the exit code is left, for example `0xC0000135` for a missing DLL.
 
+## Logs & solution
+
+The tab right of **Changes**. It works without internet and without AI. For a failed app it fills by itself: first the logs, then the articles, then the AI answer.
+
+| Block | Content |
+| --- | --- |
+| Solution | The cause in one sentence, the steps with the most likely fix first, commands to copy, the certainty (high, medium, low) and why. Every step names its source: a log line, a Microsoft article, a blog, a fix from your database, or the AI |
+| What is known, and the next test | What the logs prove, what is not the cause, and the next test with a command. The tool never ends with "unknown" |
+| Logs analysed | One line per log: time range, lines read, lines about this app, errors |
+| Decisive lines | The lines that decide the result, in the order they happened, with file and line number. The first real error is marked |
+| Not analysed | Logs that were missing or not readable, and why. "Not checked" is never shown as "nothing found" |
+| Articles reviewed | Title, link, source, date, the sentence that fits, what it recommends, and if it fits this case and why. An article does not count only because the number appears in it |
+| AI opinion | Which AI and model, its answer and certainty, always "not verified". The tool checks the answer: links, error codes and file names that were not in the facts are removed, steps without evidence are marked as a guess, unsafe steps (for example turning off security software) are removed. Logs win over Microsoft, Microsoft over blogs, blogs over AI |
+| Did it help? | **It worked** and **Did not help** are saved in the database. A fix that worked comes first next time |
+
+- **What is sent to the AI** shows the exact text with masked names. An AI answer is never run.
+- For apps that worked or are still waiting, the tab invents no problem. It shows what was read, any warnings, and **Ask AI** for a second opinion.
+- It works for Win32 apps, Store apps (WinGet), MSI line-of-business apps and Configuration Manager apps.
+- Installer types: PSAppDeployToolkit 3 and 4 (phase, command, exit code, the lines before the first error, logs in subfolders), MSI (the action that failed, the custom action and its message), Inno Setup, NSIS, InstallShield, WiX Burn, MSIX/AppX, Store and WinGet. The type comes from the installer log, else from the install command. Each type has its log places, exit codes and silent switches, with the source.
+- Detection scripts are summed up in plain words. The result comes from what Intune logged. The script is never run.
+- Without an error code the article search uses the words of the error line and the installer type. Names of the device, the user and the company, paths and IDs are removed. The app name is only sent with `-IncludeAppName`.
+
+## Package check
+
+Below the result of an Intune app. Every finding has a severity, the evidence and the fix. The answer is **Ready for production**, **Ready with remarks** or **Not ready**.
+
+Checked: detection rule (exact version, older versions, script without output), install command (silent, password or key in readable form, wrong file name, no log), uninstall command, return codes and restart behaviour, SYSTEM or user, requirements, dependencies and supersedence, signatures and runtimes of what was installed, and the install time. A check that could not run is listed as **not checked**, never as passed. A password is reported, but never shown.
+
+## Device overview and test record
+
+- **Menu ... > Device overview:** how many apps work, failed, wait or are unclear, grouped by reason, and the apps to look at first. **Save as HTML and CSV** writes both to the reports folder.
+- **Menu ... > Test record:** every tested result: app, version, date, computer, result, exit code, time, package check and your note. **Save for approval (HTML)** makes a page with lines for the names and signatures.
+- **Menu ... > Open copied logs:** opens a Download logs folder or copied Intune logs in a second window.
+
+## Self-check
+
+**Menu ... > Self-check**, or `.\Watch-IntuneApp.ps1 -SelfCheck` in the console: are the Intune logs readable, does the tool run as administrator, which event logs are readable, does the internet work, which AI is ready, is the database open, are all scripts signed and unchanged, and are there errors of the tool.
+Errors of the tool are written to `Logs\IntuneAppWatch-errors.log` in the tool folder: at most 512 KB, without passwords, with masked names.
+
 ## What is checked
 
 - All Intune Management Extension logs, including rotated ones
+- Configuration Manager: `AppEnforce.log`, including rotated ones
 - Download progress from Delivery Optimization
-- Installer logs (MSI, PSAppDeployToolkit, others) in the Intune log folder and `C:\Windows\Logs\Software`
+- Installer logs (MSI, PSAppDeployToolkit, Inno Setup, WiX Burn, InstallShield, others) in the Intune log folder, `C:\Windows\Logs\Software` with subfolders, and new files in `C:\Windows\Temp` from the time of the installation
 - Event Viewer: Device Management, MsiInstaller, application crashes, messages about missing DLLs, AppLocker, App Control, Defender, AppX
 - Registry: Intune app status, MSI line-of-business apps, installed programs
 - Detection rules: file, registry and MSI rules are tested live. Detection scripts are shown, not executed.
@@ -189,7 +259,7 @@ Good to know: Windows writes the Application Popup event only when it shows the 
 ## Articles
 
 The tool searches Microsoft Learn, Microsoft Q&A, MVP blogs, community blogs and the PSADT forum.
-Only the error code and general words are sent. An article is shown only when it really contains the error code.
+Only the error code and general words are sent. An article counts only when it names the error in connection with installing an app, not when the number only appears in a list or in another product. Sources that did not answer are listed.
 
 ## Copilot (optional, sign in once)
 
@@ -242,6 +312,7 @@ Every computer gets its own file, also when the folder is copied or shared.
 - Saved: results of real tests, when you open the app in the in-depth analysis. The same error with the same cause is one entry with a counter.
 - It becomes a **known error** after 2 tests with the same behaviour, or 3 for errors that are often temporary (1618, network).
 - Not saved: running or waiting apps, apps that were already installed, requirements not met, the same attempt twice, AI answers.
+- Also saved: **It worked** and **Did not help** of the tab Logs & solution, and one line per test for the test record. A database of an older version is upgraded by itself, nothing is lost.
 - An error that was seen only once is deleted after 90 days.
 - When the app works again, the tool saves what changed, for example the install command. Passwords and license keys are masked.
 - A new version of the app still finds the old entries.
@@ -271,16 +342,17 @@ Do not let Git or an editor change the line ends of the scripts, this breaks the
 .\Watch-IntuneApp.ps1 "7-Zip" -Once                            # analyse once and stop
 .\Watch-IntuneApp.ps1 "7-Zip" -LogPath D:\Logs -Once           # logs copied from another device
 .\Watch-IntuneApp.ps1 -ShowDatabase                            # known errors of all apps
+.\Watch-IntuneApp.ps1 -SelfCheck                               # what works on this device
 .\Watch-IntuneApp.ps1 "7-Zip" -DatabasePath \\server\share\my.db
 ```
 
-`-NoWeb`, `-NoChanges`, `-NoNotice`, `-Ai Auto|Always|Copilot|Local|Off`, `-RedactWord "MyCompany"`, `-NoDatabase`, `-LookbackDays 14`. All options: `Get-Help .\Watch-IntuneApp.ps1 -Full`
+`-NoWeb`, `-IncludeAppName` (also sends the app name to the article search), `-NoChanges`, `-NoNotice`, `-Ai Auto|Always|Copilot|Local|Off`, `-RedactWord "MyCompany"`, `-NoDatabase`, `-LookbackDays 14`. All options: `Get-Help .\Watch-IntuneApp.ps1 -Full`
 
 `-Ai Local` never uses Copilot. `-Ai Off` uses no AI at all.
 
 ## Tests
 
-`Invoke-Pester .\tests` (Pester 5). The tests use made-up apps only.
+`Invoke-Pester .\tests` (Pester 5), in Windows PowerShell 5.1 and PowerShell 7. The tests use made-up apps only. They include test logs for each kind of failure and AI answers with an invented link, an invented code, an injected instruction, an empty answer and a timeout.
 
 ## Note
 

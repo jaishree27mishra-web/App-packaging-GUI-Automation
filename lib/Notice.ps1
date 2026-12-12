@@ -26,7 +26,7 @@ function Get-ResultTime {
     if ($Row.Kind -eq 'MSI') { $e = $Row.Events | Sort-Object Time | Select-Object -Last 1; if ($e -and $e.Status -eq $Row.Status) { return $e.Time }; return }
     $st = $Live.Session.States[$Row.Key]; if (-not $st) { return }
     if ($Row.Status -eq 'FAILED' -and $st.Download -and $st.Download.Error) { return $st.Download.Time }
-    if (-not $st.Attempts.Count) { return }
+    if (-not $st.Attempts.Count) { if ($Row.Status -eq 'FAILED') { return $st.CheckFailed }; return }
     $a = $st.Attempts[$st.Attempts.Count - 1]
     if ($a.End) { return $a.End }
     if ($a.Runs.Count -and $a.Runs[$a.Runs.Count - 1].ExitTime) { return $a.Runs[$a.Runs.Count - 1].ExitTime }
@@ -44,7 +44,7 @@ function Get-Notice {
         if (-not $old -or $old.Sig -ne $sig) { $Live.Told[$row.Key] = [pscustomobject]@{ Sig = $sig; Sent = $false }; continue }
         if ($old.Sent) { continue }
         $old.Sent = $true
-        $word = if ($row.Status -eq 'FAILED') { 'Failed' } elseif ($row.Text -match 'removed|is gone') { 'Removed' } else { 'Installed' }
+        $word = if ($row.Status -eq 'FAILED') { 'Failed' } elseif ($row.Text -match 'removed|is gone') { 'Removed' } elseif ($row.Text -match 'was repaired') { 'Repaired' } else { 'Installed' }
         $title = "${word}: $($row.Name)"; if ($title.Length -gt 60) { $title = $title.Substring(0, 58) + '..' }
         $text = "$($row.Text)"; if ($text.Length -gt 200) { $text = $text.Substring(0, 198) + '..' }
         [pscustomobject]@{ Key = $row.Key; Status = $row.Status; Title = $title; Text = $text }
@@ -101,41 +101,41 @@ function Send-Notice {
 # SIG # Begin signature block
 # MIIHIwYJKoZIhvcNAQcCoIIHFDCCBxACAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCA/AopND+Pb3I7O
-# rDLsMARzB8qrUDtzQ3ZF0xmLdUHPWqCCBBEwggQNMIICdaADAgECAgkA8Mdw4GBD
-# rBQwDQYJKoZIhvcNAQELBQAwKTEnMCUGA1UEAxMeSW50dW5lIEFwcCBXYXRjaCAo
-# c2VsZi1zaWduZWQpMB4XDTI2MTIxMTE0NDI1NVoXDTMxMTIxMjE0NDI1NVowKTEn
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCDiIMcfgazw91cZ
+# 1JDMJ6odRzEn8fazC47krRe/hZhju6CCBBEwggQNMIICdaADAgECAgkA86de/ZMB
+# UgowDQYJKoZIhvcNAQELBQAwKTEnMCUGA1UEAxMeSW50dW5lIEFwcCBXYXRjaCAo
+# c2VsZi1zaWduZWQpMB4XDTI2MTIxMTE3MDcyMFoXDTMxMTIxMjE3MDcyMFowKTEn
 # MCUGA1UEAxMeSW50dW5lIEFwcCBXYXRjaCAoc2VsZi1zaWduZWQpMIIBojANBgkq
-# hkiG9w0BAQEFAAOCAY8AMIIBigKCAYEAx7vRFW3SVmpb6MMMnEbR5qwnjDOu0nRo
-# F5Z6xmpUE8586OPhSVUorzpZMGhIj22RW79oqfrIhXjmKCQ5XkKc9U5SUE3SSjcC
-# 8ZmBuLBeSK4N5ZOqaVrqwJbq5X8McbpMXx7fs44se0wiQGDYQ1yCLOY+E/O/gNdV
-# QFmLs91iQRBrxLnlxjfSRYEfqNHDyy4FtYIi8kW8uclIjI0vn9idJ4KhlSzYSCt8
-# LHfwRVOfkYV0cHIrqxnixgBIHHhFrkIZkJomoLXgS1PrIvKlFh9YZWMuYgE2gYAG
-# xv60PhL88+1bJj8SGLh9ONsZtgLncuX+bI5aUyAVFNxlhU2EtoOqj65n/qE5yXYk
-# x9XH/Es2tvxsnOJ/fZGCXj+54XX153CWWPbjt/3THaKiAYpEleT8TsI7RI8rX0Ll
-# ymW+8F0N79Rw6bHu+Skp+YaCQBH1ZdmO38HAm5ZauERYpgh3gZSSNE/EN7/Tgno0
-# KN0izH6tQt8VIv6l593AhuaQL+4PRfaRAgMBAAGjODA2MAwGA1UdEwEB/wQCMAAw
+# hkiG9w0BAQEFAAOCAY8AMIIBigKCAYEAnfWsf8iN6F9J0zF5qq2vJHa5J8dAGG9A
+# e9+0MkGDaB0RkI5AmHi/i7Dpto8DPMiRneZVGpL0roCejHfc7zzKgxO9dNiY/o2g
+# I8NDlvP7UnacRgAHO1GwRKmCf3uRe+0k8m7Rkbzau8QxHPYMbiOuYmp0CqWAKGLO
+# Mnxy/TGt1cLbVjA5Z+8iF7GsH8O7gtaXvfEuaOnacVfRvJyi0SWR2WZyf7sWlk+V
+# Zop6rGEHhlllVS5aey/Q3muBUOvEy0l2lfBlS29EyMaQnONNaRuWtM5P10AewNud
+# XU7UrUH+Vz5875RnHy44uGExZkjIpiCoyDfNTY797ORLm/Le7jsjRR7iSOBXsY9d
+# xpgN3wc+ug71H+ckeeR49JKUuI7LXvmTFUrHpWJEkHwtSlIbN9jvgMjK6ekG2VIW
+# /tjZ5l5DTSmxLgLJtlqnDUtUtq7pBZ3paQCADHqnslRq5K0mm4mQJs9cr0+D402C
+# L3PiQ2yb8Jbh118loTpme1GHfeKljFF1AgMBAAGjODA2MAwGA1UdEwEB/wQCMAAw
 # DgYDVR0PAQH/BAQDAgeAMBYGA1UdJQEB/wQMMAoGCCsGAQUFBwMDMA0GCSqGSIb3
-# DQEBCwUAA4IBgQBVMf0rjXmuHPZAs8FASCPOBBg5sit3PvwJxlXBwORVZ2LyRAPT
-# ao97YJX7lW3LGtlPB9GXMdvvXWZYW+1LxfbW9gWcNkVNOTBzs7vVmCE1B4s1WnpP
-# 15i4rPG6E0bpMZFGm3P1zkkTZKOZrREc4HESKqM+kEF75Ug1Nkh6QPNfIf6lr+DY
-# QQmHt+jXJaP7PPLqRrus/TDqh7h8i33JH2EFD40+tcWHiaLFKKURaBp89+r5rNFO
-# Bs+AxAGIA+SCDNNORL8jA2w3KsWfwdiV8EFGKYsyxwk3PNHoAv90WmAlMucX1op7
-# X2kGgA8uLgs92iJturiceL/MVnjiEUM96+E/IIn4h3AfwqyeWiq0EoqSQGL86YV+
-# 41UVDPaWxxLeIGVPmbfmqnpDZCSFNpTgHGJ1Sbs01i3opFPtn08jZ52jMfeAn2ks
-# LtscJ1zxkrfJ/oNBILvVvqUeVwqDFhsSKGMVf9o/SsVX+95ZA5aiB/t07xxqWMsP
-# cN2+rWuhQ8ZnLgExggJoMIICZAIBATA2MCkxJzAlBgNVBAMTHkludHVuZSBBcHAg
-# V2F0Y2ggKHNlbGYtc2lnbmVkKQIJAPDHcOBgQ6wUMA0GCWCGSAFlAwQCAQUAoIGE
+# DQEBCwUAA4IBgQCNxtmgOxzaxwNn94VYI65H4+F86Xvu/ql0qqzkx28dkRpAIhb/
+# IepqJHVfUoXhBUOe2+0uLw6c85/rZPyqUMEZUNRyHoYKsBcAs85clu9+4RjW0awt
+# g63rtJ4A/bsyA/xYgshHjGxFTaxBXGcDUCbVtcADCb8EpWq8IeXo1MHWu+deRjS6
+# GoVdr54duNmZhaMXm6+U17n8522uJZRkmiwYomptDwhWM4H0jTzuoVAODjG3C4Z0
+# 30yawIVmXz62LcGCiZgzNrWs20Jds80DstBz26MVKTXvvP0NTo88nVF9buI0gTQV
+# J4BWKMJqBB1EJJCjAEE8E+kwBHGTpqOlZlG2b/1ctXM3GmMypSLIGeAK1s2o+Aps
+# XF7k2sx93iVCf7CJB8+JsGsQlpahflalUhPGeSQjmpRP/Pq7izon/3qO02z81oLb
+# 5JaEEvm4ySaOGgJ/YNKLGwIVVJbffUry/0fcJ80WOXM4bIeeu0+RuqJVCI3i13OJ
+# 3l3RQ+SL32aLSsYxggJoMIICZAIBATA2MCkxJzAlBgNVBAMTHkludHVuZSBBcHAg
+# V2F0Y2ggKHNlbGYtc2lnbmVkKQIJAPOnXv2TAVIKMA0GCWCGSAFlAwQCAQUAoIGE
 # MBgGCisGAQQBgjcCAQwxCjAIoAKAAKECgAAwGQYJKoZIhvcNAQkDMQwGCisGAQQB
 # gjcCAQQwHAYKKwYBBAGCNwIBCzEOMAwGCisGAQQBgjcCARUwLwYJKoZIhvcNAQkE
-# MSIEICVO/fzX41cBm7DZb1Riqm3cxs1KZ6M4ICNwXOugJTVtMA0GCSqGSIb3DQEB
-# AQUABIIBgH6WlgE+XDlLe+o0CVL20/lm3Jm33KYjrCodD41S1qk0u40M8XO1yL0N
-# 2JqEZjFuyRh8aFwpYXBJoyHY07S5F0cBlSB0EIqyrdJKDFA75okjVMoh+llfJS8+
-# jw9q2oWVnrAL536DYF3zg8qVhyXGwZY6gnvbtaAhZIlwubZjCXYXgrCDOH0Q8of2
-# YnMwOf7EVfbP9cnxfDXeoWkmPzerforkw/CApOVwInD2gTxHMym3OF9TzEzNOt3e
-# 6CLNja/pAxlrVIfV/IGBIw3ZLuW5xCFYaf1r7oytGNNNFy21OnqzbR0Z8yVq6NH/
-# HSrbmLkBm7eCyTV4dPNNZAZrtvnnT8F4vPO26z6xuuM+Ulmv4cIOp05KktrqlFjd
-# FsjQloecUlmNKlMZYkEtfDJzxyxHaL1+tRzPjhQErXrnfmy3EbyoKGCPM0YRxrZD
-# HAY1Q03B/3hXek88g0qTaI0pjHQnFQVYmD6ku3vp9zYTHLrP3QBBv7n85BnYzkUi
-# Jra0yAr82w==
+# MSIEID33kJafVQaZJMcqc13UGkCuDEaY5yCkEej/ppla4NFkMA0GCSqGSIb3DQEB
+# AQUABIIBgJ1nH6ziPGWfncnPsIzIiMt9u2rmQqK+VcwxDXI7FhSrYtCIem35HS4R
+# 9qfKqMDBa5s/mzdcgGmktX7VREaF1z2m5K+Z8ViyzlZQmcmeVZdQr2GNHTq+Z82D
+# EBfj80YdDUcOacM311FlWVFphXmWfo9dVQnY0h+UKHmz2FCfig3RNX1w5MwAXBdV
+# 2nByOmj+QYvmtb6vcOwpJfYPJDP/pglah0SCWm2STpmIS/KhA9QOA3PMbbpg/PP/
+# 02hnkFJEUHZvOeTGbSn9W9UBpWNVPK0sUV+m9+Grs7n3ukGf/w/H5IhaCndmXKEK
+# AzI2k+ANydpHPZPFcZO9lLuVr6tTwRFO6B1vBiEORFHX9X6B8rbfdmvZrFDcVUUj
+# 5VQHCsd8sBTK5DTbmADZ/iCvUISgQkDftMrHLPUeGogGjlXb0Eeny/4ytj386h2M
+# HxgdjM/4qfq3rKccSvykgJZCFPAMGQZqA4VIs1Dnh+Qhyn2IrbYDxhmz9Z+CiOym
+# /Pp/yODlng==
 # SIG # End signature block

@@ -52,13 +52,12 @@ function Get-ResultBlock {
     }
     if ($s -and $s.Named) { Get-StepBlock $Analysis.Verdict }
     New-Block 'From your database' @(foreach ($x in (Get-KnownText $Analysis)) { New-Line $x })
-    if ($Analysis.Web) {
-        New-Block 'Articles' @(
-            foreach ($a in ($Analysis.Web.Articles | Select-Object -First 5)) { New-Line $a.Title -Url $a.Url -Sub "$($a.Tier): $($a.Source)" }
-            if (-not $Analysis.Web.Articles.Count) { New-Line $(if ($Analysis.Web.Online) { 'No article contains this error code.' } else { 'No internet access, so no articles were searched.' }) -Tone 'Dim' })
+    # Articles, the AI opinion and the steps with their sources are in the tab "Logs & solution".
+    if ($Analysis.Verdict.Status -eq 'FAILED' -and ($Analysis.Web -or $Analysis.Ai)) {
+        $n = if ($Analysis.Web) { @($Analysis.Web.Articles | Where-Object { -not $_.PSObject.Properties['Fits'] -or $_.Fits }).Count } else { 0 }
+        New-Block 'Logs & solution' @(New-Line "$(if ($Analysis.Web) { "$(Format-Count $n 'article') fit$(if ($n -eq 1) { 's' })" } else { 'No article search' }), AI: $(if ($Analysis.Ai -and $Analysis.Ai.Used) { 'answered' } elseif ($Analysis.Ai) { 'not available' } else { 'not asked' }). Open the tab Logs & solution for the steps with their sources." -Tone 'Dim')
     }
-    $ai = $Analysis.Ai
-    if ($ai) { New-Block $(if ($ai.Used) { 'AI suggestion, not verified' } else { 'AI' }) @(if ($ai.Used) { New-Line $ai.Answer -Sub (Get-AiSource $ai) } else { New-Line $ai.Problem -Tone 'Dim' -Sub 'The report contains a ready prompt with masked names.' }) }
+    if ($Analysis.PSObject.Properties['Check'] -and $Analysis.Check) { Get-CheckBlock $Analysis.Check }
     if ($Analysis.Verdict.Status -eq 'FAILED') {
         foreach ($p in ($Analysis.PackageLogs | Where-Object { $_.Lines.Count } | Select-Object -First 2)) { New-Block "Installer log: $($p.Name)" @(foreach ($l in ($p.Lines | Select-Object -Last 6)) { New-Line $l -Tone 'Mono' }) }
     }
@@ -78,14 +77,25 @@ function Get-ChangeBlock {
     # What an installation changed, as blocks.
     param($Record)
     $a = Get-PackageAdvice $Record; $s = $a.Summary
-    New-Block $(if ($Record.Action -eq 'Uninstall') { 'This uninstallation' } else { 'This installation' }) @(
+    $c = [Globalization.CultureInfo]::InvariantCulture; $none = -not ($s.New.Count + $s.Changed.Count + $s.Removed.Count + $s.Registry.Count + $s.System.Count + $s.Left.Count)
+    New-Block "This $(Get-ActionWord $Record)" @(
+        New-Line "$($Record.Start.ToString('d MMM HH:mm:ss', $c)) to $($Record.End.ToString('HH:mm:ss', $c))" -Tone 'Dim'
+        if ($none) { New-Line 'No file, registry key or Windows setting of the app was changed.' -Tone 'Warn' -Sub "Either the $(Get-ActionWord $Record) did nothing, or it changed something at a place that is not checked. See the list below." }
+        else {
         New-Line "$(Format-Count $s.New.Count 'new file'), $($s.Changed.Count) changed, $($s.Removed.Count) removed$(if ($s.Size) { ", $(Format-Size $s.Size)" })" -Sub (($s.Kinds | Select-Object -First 5 | ForEach-Object { "$($_.Count) $($_.Kind)" }) -join ', ')
-        if ($s.Registry.Count) { New-Line (Format-Count $s.Registry.Count 'registry key') -Sub (($s.Areas | Select-Object -First 5 | ForEach-Object { "$($_.New + $_.Changed + $_.Removed) $($_.Area)" }) -join ', ') })
+        if ($s.Registry.Count) { New-Line (Format-Count $s.Registry.Count 'registry key') -Sub (($s.Areas | Select-Object -First 5 | ForEach-Object { "$($_.New + $_.Changed + $_.Removed) $($_.Area)" }) -join ', ') }
+        if ($s.System.Count) { New-Line (Format-Count $s.System.Count 'Windows setting') -Sub (($s.System | Group-Object Kind | Sort-Object Count -Descending | ForEach-Object { "$($_.Count) $($_.Name.ToLowerInvariant())" }) -join ', ') } })
     New-Block 'Check before production' @(foreach ($c in $a.Checks) { New-Line $c.Text -Tone $(if ($c.Level -eq 'Info') { '' } else { "$($c.Level)" }) })
     New-Block 'For your package' @(foreach ($f in $a.Facts) { New-Line $f.Value -Sub $f.Name })
     New-Block 'Folders' @(foreach ($f in ($s.Folders | Select-Object -First 8)) { New-Line $f.Folder -Sub "$(Format-Count $f.Files 'file'), $($f.Binaries) DLL or EXE, $(Format-Size $f.Size)" }; if ($s.Folders.Count -gt 8) { New-Line "$($s.Folders.Count - 8) more in the full list" -Tone 'Dim' })
     New-Block 'Windows settings' @(foreach ($x in ($s.System | Where-Object { $_.Kind -ne 'App path' } | Select-Object -First 12)) { New-Line "$($x.State) $($x.Kind.ToLowerInvariant()): $($x.Path)" -Sub "$($x.Detail)" })
     New-Block 'DLLs and programs' @(foreach ($f in ($s.Binaries | Select-Object -First 40)) { New-Line $f.Path -Tone 'Mono' }; if ($s.Binaries.Count -gt 40) { New-Line "$($s.Binaries.Count - 40) more in the full list" -Tone 'Dim' })
+}
+
+function Get-CheckedBlock {
+    # Which logs, events, registry keys, files and DLLs were checked.
+    param([object[]]$List)
+    New-Block 'What was checked' @(foreach ($x in $List) { if ($x) { New-Line "$($x.Area): $($x.Text)" -Sub $x.Detail -Tone $x.Tone } })
 }
 
 function Get-KnownBlock {
@@ -107,7 +117,7 @@ function ConvertFrom-ConsoleText {
     param([object[]]$Records)
     $rows = New-Object System.Collections.Generic.List[string]; $open = ''
     foreach ($r in $Records) { $m = $r.MessageData; if ($m -is [string]) { $rows.Add($m); continue }; if (-not $m) { continue }; $open += "$($m.Message)"; if (-not $m.NoNewLine) { $rows.Add($open); $open = '' } }
-    $title = 'Result'; $lines = New-Object System.Collections.Generic.List[object]; $skip = $true
+    $title = 'Result'; $lines = [System.Collections.Generic.List[object]]::new(); $skip = $true
     foreach ($t in $rows) {
         if ($t -match '^=+$') { $skip = -not $skip; $lines.Clear(); continue }
         if (-not $t.Trim() -or $t -match 'Intune App Watch') { continue }
@@ -138,7 +148,7 @@ function Get-LiveDetail {
     $s = $Live.Session; if (-not $s.Policies[$Key]) { return }
     $st = Get-AppState $s $Key; $now = if ($s.Live) { Get-Date } elseif ($st.LastEntry) { $st.LastEntry } else { Get-Date }
     $v = Get-Verdict $st $now; $a = if ($st.Attempts.Count) { $st.Attempts[$st.Attempts.Count - 1] } else { $null }
-    $meta = @($script:IntentNames[$st.Intent]); $c = [Globalization.CultureInfo]::InvariantCulture
+    $meta = @(Get-IntentText $st.Policy); $c = [Globalization.CultureInfo]::InvariantCulture
     if ($a -and $a.Start) { $meta += "started $($a.Start.ToString('d MMM HH:mm', $c))"; if ($v.To -and $v.Final) { $min = ($v.To - $a.Start).TotalMinutes; if ($min -ge 0 -and $min -lt 1440) { $meta += $(if ($min -lt 1) { 'took less than a minute' } else { "took $([int][math]::Round($min)) min" }) } } }
     if ($v.Code) { $meta += "code $($v.Code.Display)" }
     $head = $v.Headline; if ($row -and $row.Status -eq 'IN PROGRESS' -and $row.Text) { $head = $row.Text }
@@ -170,7 +180,7 @@ function Invoke-LiveWorker {
         while (-not $Shared.Stop) {
             try {
                 if (-not $first) { [void](Update-LiveList $live); Update-Recorder $live }
-                if ($live.Session.Policies.Count -ne $known) { $known = $live.Session.Policies.Count; Send-Window $Shared 'Names' @($live.Session.Policies.Values | ForEach-Object { [pscustomobject]@{ Id = "$($_.Id)".ToLowerInvariant(); Name = "$($_.Name)"; Intent = [int]$_.Intent } }) }
+                if ($live.Session.Policies.Count -ne $known) { $known = $live.Session.Policies.Count; Send-Window $Shared 'Names' @($live.Session.Policies.Values | ForEach-Object { [pscustomobject]@{ Id = "$($_.Id)".ToLowerInvariant(); Name = "$($_.Name)"; Intent = [int]$_.Intent; Source = "$($_.Source)" } }) }
                 $rows = @(Get-LiveRowData $live); $sig = ($rows | Sort-Object Key | ForEach-Object { "$($_.Key)|$($_.Name)|$($_.Sub)|$($_.Time)|$($_.Percent)" }) -join "`n"
                 if ($first -or $sig -ne $rowSig) { $rowSig = $sig; Send-Window $Shared 'Rows' $rows }
                 if ($real) { foreach ($n in @(Get-Notice $live $since)) { Send-Window $Shared 'Notice' $n } }
@@ -198,38 +208,92 @@ function Invoke-LiveWorker {
     finally { if ($script:Recorder) { Stop-Recorder } }
 }
 
+function New-SolutionMessage {
+    # The tab "Logs & solution" for the window. Step: Logs, Articles or Done.
+    param([string]$Key, [string]$Core, $Analysis, [string]$Step = 'Done')
+    $an = $Analysis; $sol = Get-Solution $an; $an.Solution = $sol
+    $busy = switch ($Step) { 'Logs' { 'Searching articles...' } 'Articles' { $(if ($Ai -ne 'Off' -and $an.Verdict.Status -eq 'FAILED') { 'Waiting for the AI. A local AI can take a few minutes.' }) } default { '' } }
+    $blocks = @(Get-SolutionBlock $sol -NoWeb:$NoWeb)
+    if ($busy) { $blocks = @(New-Block 'Working' @(New-Line $busy -Tone 'Dim')) + $blocks }
+    [pscustomobject]@{ Key = $Key; Core = $Core; Step = $Step; Blocks = $blocks; CanVote = [bool]$sol.CanVote -and $Step -eq 'Done'; CanAsk = $Step -eq 'Done' -and -not ($an.Ai -and $an.Ai.Used) -and $Ai -ne 'Off'; HasPrompt = $Step -eq 'Done' }
+}
+
+function Get-SelfCheckBlock {
+    param([object[]]$List)
+    New-Block 'Self-check' @(foreach ($x in $List) { New-Line "$($x.Part): $($x.Text)" -Tone $(switch ($x.State) { 'Ok' { 'Good' } 'Warn' { 'Warn' } default { 'Bad' } }) -Mark $x.State -Sub $x.Todo })
+}
+
 function Invoke-DeepJob {
-    # One request of the window: Analyse, Changes, Search, Report, List, Ask, Note or Known.
+    # One request of the window: Analyse, Changes, Search, Logs, List, Ask, Note, Known, Vote, Prompt, SelfCheck, Overview or TestRecord.
     param($Shared, $Live, [hashtable]$Cache, $Job)
     $key = $Job.Key; $s = $Live.Session; $have = $Cache[$key]
     if ($Job.Kind -eq 'Known') { Send-Window $Shared 'Page' ([pscustomobject]@{ Title = 'Known errors'; Sub = 'Results of the apps tested on this computer'; Blocks = @(Get-KnownBlock) }); return }
+    if ($Job.Kind -eq 'SelfCheck') { Send-Window $Shared 'Page' ([pscustomobject]@{ Title = 'Self-check'; Sub = 'What the tool can read and use on this device'; Blocks = @(Get-SelfCheckBlock (Get-SelfCheck $LogPath (Split-Path $PSScriptRoot -Parent) -NoInternet:$NoWeb)) }); return }
+    if ($Job.Kind -eq 'TestRecord') { Send-Window $Shared 'Page' ([pscustomobject]@{ Title = 'Test record'; Sub = 'Every tested result saved on this computer, newest first'; Blocks = @(Get-TestRecordBlock (Get-TestRecord)); Action = 'Save for approval (HTML)'; ActionJob = 'TestRecordExport' }); return }
+    if ($Job.Kind -eq 'TestRecordExport') { $f = Export-TestRecord @(Get-TestRecord) $ReportPath; Send-Window $Shared 'Open' $f; Send-Window $Shared 'Note' "Saved: $(Split-Path $f -Leaf)"; return }
     [void](Update-LiveList $Live)
+    if ($Job.Kind -in 'Overview', 'OverviewExport') {
+        $o = Get-DeviceOverview @($Live.Rows.Values)
+        if ($Job.Kind -eq 'Overview') { Send-Window $Shared 'Page' ([pscustomobject]@{ Title = 'Device overview'; Sub = 'All apps of the live list on this device'; Blocks = @(Get-OverviewBlock $o); Action = 'Save as HTML and CSV'; ActionJob = 'OverviewExport' }) }
+        else { $f = Export-DeviceOverview $o $ReportPath; Send-Window $Shared 'Open' $f; Send-Window $Shared 'Note' "Saved: $(Split-Path $f -Leaf) and the CSV file next to it." }
+        return
+    }
+    if ($Job.Kind -eq 'Logs') {
+        if ($key -match '^\{') {
+            $row = $Live.Rows[$key]; $n = if ($row) { $row.Name } else { $key }
+            $out = @(Write-LobResult $n $key 6>&1 | Where-Object { $_ -is [Management.Automation.InformationRecord] } | ForEach-Object { "$($_.MessageData)" })
+            $r = Save-LogFolder $s $n $null ($out -join "`r`n") @(Get-LobEvent (Get-Date).AddDays(-$LookbackDays) | Where-Object { $_.ProductCode -eq $key -and $_.LogFile } | ForEach-Object { $_.LogFile }) $LogFolder
+        } else {
+            # The analysis on the screen. While the app is still running there is none, so it is made now.
+            $st = Get-AppState $s $key
+            $an = if ($have -and $have.Core -eq $Job.Text) { $have.An } else { Invoke-Analysis $s $st (Get-Verdict $st $(if ($s.Live) { Get-Date } elseif ($st.LastEntry) { $st.LastEntry } else { Get-Date })) }
+            if ($an.Verdict.Final -and -not $an.Changes -and $script:ChangePath -and $s.Live -and $an.State.Attempts.Count) { $an.Changes = Find-ChangeRecord $script:ChangePath $key $an.State.Attempts[$an.State.Attempts.Count - 1].Start }
+            $r = Save-LogFolder $s $st.Name $an '' @() $LogFolder
+        }
+        Send-Window $Shared 'Open' $r.Path
+        Send-Window $Shared 'Note' "Saved: $(Split-Path $r.Path -Leaf)$(if ($r.Missing.Count) { '. Some parts could not be read, see Information.txt.' })"; return
+    }
     if ($Job.Kind -eq 'Analyse') {
         if ($key -match '^\{') {
             $row = $Live.Rows[$key]; $out = @(Write-LobResult $(if ($row) { $row.Name }) $key 6>&1)
-            Send-Window $Shared 'Result' ([pscustomobject]@{ Key = $key; Core = $Job.Text; Blocks = @(ConvertFrom-ConsoleText ($out | Where-Object { $_ -is [Management.Automation.InformationRecord] })); Report = $false; CanAsk = $false; CanNote = $false }); return
+            Send-Window $Shared 'Result' ([pscustomobject]@{ Key = $key; Core = $Job.Text; Blocks = @(ConvertFrom-ConsoleText ($out | Where-Object { $_ -is [Management.Automation.InformationRecord] })); CanAsk = $false; CanNote = $false })
+            # The tab "Logs & solution" for MSI line-of-business apps.
+            $deepShared = $Shared; $deepKey = $key; $deepCore = $Job.Text
+            $an = Invoke-LobAnalysis $(if ($row) { $row.Name }) $key -OnStep { param($name, $x) Send-Window $deepShared 'Solution' (New-SolutionMessage $deepKey $deepCore $x $name) }
+            $Cache[$key] = [pscustomobject]@{ An = $an; Core = $Job.Text }
+            Send-Window $Shared 'Solution' (New-SolutionMessage $key $Job.Text $an 'Done'); return
         }
         $st = Get-AppState $s $key; $now = if ($s.Live) { Get-Date } elseif ($st.LastEntry) { $st.LastEntry } else { Get-Date }
-        $an = Invoke-Analysis $s $st (Get-Verdict $st $now); $have = [pscustomobject]@{ An = $an; Core = $Job.Text }; $Cache[$key] = $have
+        # The logs are shown at once, then the articles, then the AI answer.
+        $deepShared = $Shared; $deepKey = $key; $deepCore = $Job.Text
+        $an = Invoke-Analysis $s $st (Get-Verdict $st $now) -OnStep { param($name, $x) Send-Window $deepShared 'Solution' (New-SolutionMessage $deepKey $deepCore $x $name) }
+        $have = [pscustomobject]@{ An = $an; Core = $Job.Text }; $Cache[$key] = $have
     }
     elseif ($Job.Kind -eq 'Ask' -and $have) { $have.An.Ai = Get-AiAnswer $have.An }
+    elseif ($Job.Kind -eq 'Vote' -and $have) { Send-Window $Shared 'Note' (Save-SolutionVote $have.An (Get-Solution $have.An) $Job.Text) }
+    elseif ($Job.Kind -eq 'Prompt' -and $have) {
+        # Exactly what was sent to the AI, or what would be sent. Names and addresses are masked.
+        $p = if ($have.An.Ai -and $have.An.Ai.Prompt) { $have.An.Ai.Prompt } else { New-AiPrompt $have.An (Get-RedactionList $RedactWord $have.An.State.Name) }
+        $f = Join-Path $ReportPath "What was sent to the AI - $(Get-SafeName $have.An.State.Name) $((Get-Date).ToString('yyyyMMdd-HHmmss')).txt"
+        $head = if ($have.An.Ai -and $have.An.Ai.Prompt) { "Sent to $($have.An.Ai.Engine) $($have.An.Ai.Model)".Trim() } else { 'Not sent yet. This is what Ask AI would send' }
+        [IO.File]::WriteAllText($f, "$head. Intune App Watch by $script:Author.`r`n`r`n$p", (New-Object Text.UTF8Encoding $true)); Send-Window $Shared 'Open' $f; return
+    }
     elseif ($Job.Kind -eq 'Note' -and $have) {
         $ok = Set-IssueNote $have.An $Job.Text; if ($ok) { $have.An.Known = Get-KnownIssue $have.An }
         Send-Window $Shared 'Note' $(if ($ok) { 'Note saved.' } else { 'Not saved. There is no saved error for this app.' })
     }
-    elseif ($Job.Kind -eq 'Report' -and $have) {
-        if ($have.An.Verdict.Final -and -not $have.An.Changes -and $script:ChangePath -and $s.Live -and $have.An.State.Attempts.Count) { $have.An.Changes = Find-ChangeRecord $script:ChangePath $key $have.An.State.Attempts[$have.An.State.Attempts.Count - 1].Start }
-        Send-Window $Shared 'Open' (Save-AppReport $have.An $ReportPath); return
-    }
     elseif ($Job.Kind -in 'Changes', 'Search', 'List') {
         $r = if ($script:ChangePath) { Find-AppChange $Live $key $script:ChangePath -NoSearch:($Job.Kind -ne 'Search') } else { [pscustomobject]@{ Record = $null; Note = 'The changes of installations are not noted on this device.'; CanSearch = $false } }
         if ($Job.Kind -eq 'List') { if ($r.Record) { Send-Window $Shared 'Open' (Save-ChangeReport $r.Record $ReportPath) }; return }
-        Send-Window $Shared 'Changes' ([pscustomobject]@{ Key = $key; Found = [bool]$r.Record; Blocks = @(if ($r.Record) { Get-ChangeBlock $r.Record } else { New-Block 'Changes' @(New-Line $r.Note -Tone 'Dim') }); CanSearch = $r.CanSearch })
+        Send-Window $Shared 'Changes' ([pscustomobject]@{ Key = $key; Found = [bool]$r.Record; Blocks = @(if ($r.Record) { Get-ChangeBlock $r.Record } else { New-Block 'Changes' @(New-Line $r.Note) }; Get-CheckedBlock (Get-CheckedList $(if ($have) { $have.An }) $r.Record $Live.Rows[$key])); CanSearch = $r.CanSearch })
         # Now it is known if the suspected file was installed, is missing or was removed again.
         if (-not $r.Record -or -not $have -or $have.An.Verdict.Status -ne 'FAILED') { return }
         $have.An.Changes = $r.Record; $have.An.Suspect = Get-Suspect $have.An
     }
-    if ($have) { Send-Window $Shared 'Result' ([pscustomobject]@{ Key = $key; Core = $have.Core; Blocks = @(Get-ResultBlock $have.An); Report = $true; CanAsk = $have.An.Verdict.Status -eq 'FAILED' -and -not ($have.An.Ai -and $have.An.Ai.Used); CanNote = $have.An.Verdict.Status -eq 'FAILED' -and [bool]$script:DbPath }) }
+    if ($have) {
+        Send-Window $Shared 'Result' ([pscustomobject]@{ Key = $key; Core = $have.Core; Blocks = @(Get-ResultBlock $have.An); CanAsk = $have.An.Verdict.Status -eq 'FAILED' -and -not ($have.An.Ai -and $have.An.Ai.Used) -and $Ai -ne 'Off'; CanNote = $have.An.Verdict.Status -eq 'FAILED' -and [bool]$script:DbPath })
+        Send-Window $Shared 'Solution' (New-SolutionMessage $key $have.Core $have.An 'Done')
+    }
 }
 
 function Invoke-DeepWorker {
@@ -304,8 +368,9 @@ $script:WindowXaml = @'
         <ControlTemplate.Triggers><Trigger Property="IsMouseOver" Value="True"><Setter TargetName="B" Property="Background" Value="{DynamicResource Hover}"/></Trigger></ControlTemplate.Triggers>
       </ControlTemplate></Setter.Value></Setter>
     </Style>
+    <Style x:Key="TabFocus"><Setter Property="Control.Template"><Setter.Value><ControlTemplate><Rectangle Margin="-9,2,-9,6" RadiusX="7" RadiusY="7" StrokeThickness="1.5" Stroke="{DynamicResource Accent}"/></ControlTemplate></Setter.Value></Setter></Style>
     <Style x:Key="Tab" TargetType="RadioButton">
-      <Setter Property="Foreground" Value="{DynamicResource Dim}"/><Setter Property="FocusVisualStyle" Value="{StaticResource Focus}"/><Setter Property="Cursor" Value="Hand"/><Setter Property="Margin" Value="0,0,26,0"/>
+      <Setter Property="Foreground" Value="{DynamicResource Dim}"/><Setter Property="FocusVisualStyle" Value="{StaticResource TabFocus}"/><Setter Property="Cursor" Value="Hand"/><Setter Property="Margin" Value="0,0,26,0"/>
       <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="RadioButton">
         <Grid Background="Transparent"><ContentPresenter Margin="0,8,0,12"/><Border x:Name="L" Height="2" CornerRadius="1" VerticalAlignment="Bottom" Background="Transparent"/></Grid>
         <ControlTemplate.Triggers><Trigger Property="IsMouseOver" Value="True"><Setter Property="Foreground" Value="{DynamicResource Ink}"/></Trigger><Trigger Property="IsChecked" Value="True"><Setter Property="Foreground" Value="{DynamicResource Ink}"/><Setter Property="FontWeight" Value="SemiBold"/><Setter TargetName="L" Property="Background" Value="{DynamicResource Accent}"/></Trigger></ControlTemplate.Triggers>
@@ -394,8 +459,8 @@ $script:WindowXaml = @'
       <Grid x:Name="Page" Visibility="Collapsed"><Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
         <Grid Margin="36,26,28,0"><Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
           <StackPanel Margin="0,0,20,0"><TextBlock x:Name="Status" FontWeight="SemiBold" FontSize="13.5"/><TextBlock x:Name="AppName" FontFamily="{StaticResource Big}" FontSize="27" FontWeight="SemiBold" TextWrapping="Wrap" Margin="0,3,0,5"/><TextBox x:Name="Headline" Style="{StaticResource Copy}" FontSize="15"/><TextBox x:Name="Meta" Style="{StaticResource Copy}" Foreground="{DynamicResource Dim}" FontSize="12.5" Margin="0,5,0,0"/></StackPanel>
-          <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Top"><Button x:Name="Ask" Style="{StaticResource Plain}" Content="Ask AI" Margin="0,0,8,0" Visibility="Collapsed"/><Button x:Name="Report" Style="{StaticResource Plain}" Content="Report" Visibility="Collapsed"/></StackPanel></Grid>
-        <Grid Grid.Row="1" Margin="36,16,28,0"><StackPanel x:Name="Tabs" Orientation="Horizontal"><RadioButton x:Name="TabResult" Style="{StaticResource Tab}" Content="Result" IsChecked="True"/><RadioButton x:Name="TabStory" Style="{StaticResource Tab}" Content="Timeline"/><RadioButton x:Name="TabChanges" Style="{StaticResource Tab}" Content="Changes"/></StackPanel>
+          <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Top"><Button x:Name="Ask" Style="{StaticResource Plain}" Content="Ask AI" Margin="0,0,8,0" Visibility="Collapsed"/><Button x:Name="Logs" Style="{StaticResource Plain}" Content="Download logs" ToolTip="Saves all logs and the report in a folder on the desktop" Visibility="Collapsed"/></StackPanel></Grid>
+        <Grid Grid.Row="1" Margin="36,16,28,0"><StackPanel x:Name="Tabs" Orientation="Horizontal"><RadioButton x:Name="TabResult" Style="{StaticResource Tab}" Content="Result" IsChecked="True"/><RadioButton x:Name="TabStory" Style="{StaticResource Tab}" Content="Timeline"/><RadioButton x:Name="TabChanges" Style="{StaticResource Tab}" Content="Changes"/><RadioButton x:Name="TabSolution" Style="{StaticResource Tab}" Content="Logs &amp; solution"/></StackPanel>
           <TextBlock x:Name="Working" HorizontalAlignment="Right" VerticalAlignment="Center" FontSize="12.5" Foreground="{DynamicResource Dim}" Margin="0,0,0,4"/>
           <Border Height="1" VerticalAlignment="Bottom" Background="{DynamicResource Line}" Margin="0,0,0,0" Panel.ZIndex="-1"/><Canvas x:Name="Slide" Height="2" VerticalAlignment="Bottom" ClipToBounds="True" Visibility="Collapsed"><Border x:Name="Slider" Width="140" Height="2" CornerRadius="1" Background="{DynamicResource Accent}"/></Canvas></Grid>
         <ScrollViewer x:Name="Scroll" Grid.Row="2" VerticalScrollBarVisibility="Auto" Focusable="False"><StackPanel MaxWidth="780" HorizontalAlignment="Left" Margin="36,22,28,10"><ItemsControl x:Name="Body" ItemTemplate="{StaticResource BlockView}" Focusable="False"/>
@@ -404,6 +469,9 @@ $script:WindowXaml = @'
               <TextBox x:Name="FeedbackText" Style="{StaticResource Input}" Tag="What happened, or what would help you?" Height="170" MinWidth="520" MaxLength="1200" Padding="12,10" VerticalContentAlignment="Top" AcceptsReturn="True" TextWrapping="Wrap" AutomationProperties.Name="Your feedback"/>
               <TextBlock Foreground="{DynamicResource Dim}" FontSize="12.5" TextWrapping="Wrap" Margin="0,8,0,14" Text="Your mail app opens with this text. Nothing is sent before you click Send there. Please do not write passwords or internal names."/>
               <Button x:Name="FeedbackSend" Style="{StaticResource Plain}" Content="Open the mail" HorizontalAlignment="Left"/></StackPanel>
+            <StackPanel x:Name="SolutionBar" Visibility="Collapsed" Margin="0,0,0,24"><StackPanel Orientation="Horizontal"><Button x:Name="Worked" Style="{StaticResource Plain}" Content="It worked" Margin="0,0,8,0"/><Button x:Name="NotHelped" Style="{StaticResource Plain}" Content="Did not help" Margin="0,0,8,0"/><Button x:Name="AskAi" Style="{StaticResource Plain}" Content="Ask AI" Margin="0,0,8,0"/><Button x:Name="Sent" Style="{StaticResource Plain}" Content="What is sent to the AI"/></StackPanel>
+              <TextBlock Foreground="{DynamicResource Dim}" FontSize="12.5" TextWrapping="Wrap" Margin="0,8,0,0" Text="An AI answer is a suggestion. The tool never runs a command of the AI."/></StackPanel>
+            <StackPanel x:Name="PageBar" Orientation="Horizontal" Visibility="Collapsed" Margin="0,0,0,24"><Button x:Name="PageAction" Style="{StaticResource Plain}" Content="Save"/></StackPanel>
             <StackPanel x:Name="NoteBar" Visibility="Collapsed" Margin="0,0,0,24"><TextBlock Text="How did you fix it?" FontSize="15.5" FontWeight="SemiBold" Margin="0,0,0,9"/><Grid><Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions><TextBox x:Name="NoteText" Style="{StaticResource Input}" Tag="The tool shows your note when this error comes back" Padding="12,0" MinWidth="380" AutomationProperties.Name="How did you fix it?"/><Button x:Name="NoteSave" Grid.Column="1" Style="{StaticResource Plain}" Height="38" Content="Save" Margin="8,0,0,0"/></Grid></StackPanel></StackPanel></ScrollViewer>
       </Grid>
       <Border x:Name="Toast" VerticalAlignment="Bottom" HorizontalAlignment="Center" Margin="30,0,30,22" Padding="16,10" CornerRadius="10" Background="{DynamicResource Ink}" Visibility="Collapsed" MaxWidth="560"><TextBlock x:Name="ToastText" Foreground="{DynamicResource Bg}" FontSize="13" TextWrapping="Wrap"/></Border>
@@ -413,6 +481,8 @@ $script:WindowXaml = @'
 '@
 
 function Test-DarkMode { try { return (Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize' -ErrorAction Stop).AppsUseLightTheme -eq 0 } catch { return $false } }
+
+function ConvertTo-TitleColour { param($Colour) [int]$Colour.R + 256 * [int]$Colour.G + 65536 * [int]$Colour.B }
 
 function Set-WindowLook {
     # Colours like Windows: light, dark or high contrast. Does nothing when they are already right.
@@ -427,7 +497,7 @@ function Set-WindowLook {
     # The title bar gets the colour of the left side. Windows 10 ignores what it does not know.
     if ($w.Handle -and ('IntuneAppWatch.Shell' -as [type])) {
         $bar = $w.Window.Resources['Bg'].Color; $ink = $w.Window.Resources['Ink'].Color
-        [IntuneAppWatch.Shell]::Colour($w.Handle, ($bar.R * 0.299 + $bar.G * 0.587 + $bar.B * 0.114) -lt 128, $bar.R -bor ($bar.G -shl 8) -bor ($bar.B -shl 16), $ink.R -bor ($ink.G -shl 8) -bor ($ink.B -shl 16))
+        [IntuneAppWatch.Shell]::Colour($w.Handle, ($bar.R * 0.299 + $bar.G * 0.587 + $bar.B * 0.114) -lt 128, (ConvertTo-TitleColour $bar), (ConvertTo-TitleColour $ink))
     }
 }
 
@@ -452,7 +522,7 @@ namespace IntuneAppWatch { public static class Shell {
 #region window
 
 $script:Ui = $null
-$script:JobText = @{ Analyse = 'Checking logs, events and articles'; Changes = 'Looking for the list of changes'; Search = 'Searching the drive and the registry'; List = 'Writing the list'; Report = 'Writing the report'; Ask = 'Asking the AI'; Note = 'Saving'; Known = 'Reading the database' }
+$script:JobText = @{ Analyse = 'Checking logs, events and articles'; Changes = 'Looking for the list of changes'; Search = 'Searching the drive and the registry'; List = 'Writing the list'; Logs = 'Collecting the logs'; Ask = 'Asking the AI'; Note = 'Saving'; Known = 'Reading the database'; Vote = 'Saving'; Prompt = 'Writing the prompt'; SelfCheck = 'Checking the tool'; Overview = 'Counting the apps'; OverviewExport = 'Writing the files'; TestRecord = 'Reading the database'; TestRecordExport = 'Writing the page' }
 
 function Set-Visible { param($Control, [bool]$On) $Control.Visibility = if ($On) { 'Visible' } else { 'Collapsed' } }
 
@@ -494,7 +564,7 @@ function Update-Search {
             if (-not $rank.Count) { $hit = @(Find-SimilarApp $text $w.Names); foreach ($p in $hit) { $rank[$p.Id] = $n++ } }
             foreach ($p in ($hit | Select-Object -First 40)) {
                 if ($t.Rows.Find($p.Id)) { continue }
-                $x = $t.NewRow(); $x['Key'] = $p.Id; $x['Name'] = $p.Name; $x['Sub'] = "$(if ($p.Intent -eq 0) { 'Not assigned directly' } else { $script:IntentNames[[int]$p.Intent] }), no activity in the last $LookbackDays days"; $x['Tone'] = ''; $x['When'] = ''; $x['Percent'] = 0; $x['Loading'] = $false; $x['Order'] = 0; $x['Rank'] = $rank[$p.Id]; $x['Show'] = $true; $x['Extra'] = $true; $t.Rows.Add($x)
+                $x = $t.NewRow(); $x['Key'] = $p.Id; $x['Name'] = $p.Name; $x['Sub'] = "$(if ($p.Intent -eq 0) { 'Not assigned directly' } else { Get-IntentText $p }), no activity in the last $LookbackDays days"; $x['Tone'] = ''; $x['When'] = ''; $x['Percent'] = 0; $x['Loading'] = $false; $x['Order'] = 0; $x['Rank'] = $rank[$p.Id]; $x['Show'] = $true; $x['Extra'] = $true; $t.Rows.Add($x)
             }
         }
         foreach ($x in @($t.Rows)) {
@@ -512,11 +582,14 @@ function Update-Search {
 function Set-Body {
     # Fills the page for the open tab. Does nothing when it already shows this, so the place and a selection stay.
     $w = $script:Ui; $d = $w.Detail; if (-not $d) { return }
-    $tab = if ($w.TabStory.IsChecked) { 'Story' } elseif ($w.TabChanges.IsChecked) { 'Changes' } else { 'Result' }
+    $tab = if ($w.TabStory.IsChecked) { 'Story' } elseif ($w.TabChanges.IsChecked) { 'Changes' } elseif ($w.TabSolution.IsChecked) { 'Solution' } else { 'Result' }
     $r = $w.Results[$d.Key]; if ($r -and $r.Core -ne $d.Core) { $r = $null }; $c = $w.Changes[$d.Key]
-    Set-Visible $w.Report ($r -and $r.Report); Set-Visible $w.Ask ($r -and $r.CanAsk)
+    $o = $w.Solutions[$d.Key]; if ($o -and $o.Core -ne $d.Core) { $o = $null }
+    Set-Visible $w.Logs $true; Set-Visible $w.Ask ($r -and $r.CanAsk); Set-Visible $w.PageBar $false
     Set-Visible $w.NoteBar ($tab -eq 'Result' -and $r -and $r.CanNote); Set-Visible $w.ChangeBar ($tab -eq 'Changes' -and $c -and ($c.Found -or $c.CanSearch)); if ($c) { Set-Visible $w.Search $c.CanSearch; Set-Visible $w.List $c.Found }
-    $blocks, $sig = switch ($tab) { 'Story' { $d.Story, $d.Sig } 'Changes' { $(if ($c) { , $c.Blocks } else { , @() }), $(if ($c) { $c.Stamp }) } default { if ($r) { $r.Blocks, $r.Stamp } else { $d.Blocks, $d.Sig } } }
+    Set-Visible $w.SolutionBar ($tab -eq 'Solution' -and $o -and ($o.CanVote -or $o.CanAsk -or $o.HasPrompt)); if ($o) { Set-Visible $w.Worked $o.CanVote; Set-Visible $w.NotHelped $o.CanVote; Set-Visible $w.AskAi $o.CanAsk; Set-Visible $w.Sent $o.HasPrompt }
+    $wait = New-Block 'Logs & solution' @(New-Line $(if (-not $d.Ran) { 'Intune has not started this app yet, so there is nothing to analyse.' } else { 'Reading the logs...' }) -Tone 'Dim')
+    $blocks, $sig = switch ($tab) { 'Story' { $d.Story, $d.Sig } 'Changes' { $(if ($c) { , $c.Blocks } else { , @() }), $(if ($c) { $c.Stamp }) } 'Solution' { if ($o) { $o.Blocks, $o.Stamp } else { , @($wait), 'wait' } } default { if ($r) { $r.Blocks, $r.Stamp } else { $d.Blocks, $d.Sig } } }
     $sig = "$($d.Key)|$tab|$sig"; if ($sig -eq $w.Shown) { return }
     $same = $w.Shown -like "$($d.Key)|$tab|*"; $w.Shown = $sig; $w.Body.ItemsSource = [object[]]@($blocks | Where-Object { $_ }); if (-not $same) { $w.Scroll.ScrollToTop() }
 }
@@ -536,7 +609,7 @@ function Show-Detail {
     Show-Head ($text.Substring(0, 1).ToUpperInvariant() + $text.Substring(1)) (Get-StatusTone $Detail.Status) $Detail.Name $Detail.Headline $Detail.Meta
     $r = $w.Results[$Detail.Key]
     if ($Detail.Settled -and (-not $r -or $r.Core -ne $Detail.Core) -and $w.Asked[$Detail.Key] -ne $Detail.Core) { $w.Asked[$Detail.Key] = $Detail.Core; Send-Job 'Analyse' $Detail.Key $Detail.Core }
-    Set-Body; Request-Change; Update-Working
+    Set-Body; Request-Change; Request-Solution; Update-Working
 }
 
 function Request-Change {
@@ -547,11 +620,19 @@ function Request-Change {
     $w.ChangeAsked[$w.Key] = Get-Date; Send-Job 'Changes' $w.Key
 }
 
+function Request-Solution {
+    # The tab "Logs & solution" is open but there is no analysis for this state yet (the app is still running or waiting): make one.
+    $w = $script:Ui; if (-not $w.TabSolution.IsChecked -or -not $w.Detail -or $w.Detail.Key -ne $w.Key -or -not $w.Detail.Ran) { return }
+    $o = $w.Solutions[$w.Key]; if ($o -and $o.Core -eq $w.Detail.Core) { return }
+    if ($w.Asked[$w.Key] -eq $w.Detail.Core) { return }
+    $w.Asked[$w.Key] = $w.Detail.Core; Send-Job 'Analyse' $w.Key $w.Detail.Core
+}
+
 function Show-App {
     param([string]$Key)
     $w = $script:Ui; if (-not $Key -or $Key -eq $w.Key) { return }
     $w.Key = $Key; $w.Detail = $null; $w.Shown = ''; $w.Shared.Watch = $Key; $w.Body.ItemsSource = $null; $w.NoteText.Text = ''
-    Set-Visible $w.Tabs $true; foreach ($c in $w.Report, $w.Ask, $w.NoteBar, $w.ChangeBar, $w.FeedbackBar) { Set-Visible $c $false }; $w.TabResult.IsChecked = $true
+    Set-Visible $w.Tabs $true; foreach ($c in $w.Logs, $w.Ask, $w.NoteBar, $w.ChangeBar, $w.FeedbackBar, $w.SolutionBar, $w.PageBar) { Set-Visible $c $false }; $w.TabResult.IsChecked = $true
     $x = $w.Table.Rows.Find($Key); Show-Head '' '' $(if ($x) { $x['Name'] } else { '' }) '' ''
     $w.Quiet = $true; try { $w.Apps.SelectedValue = $Key; if ($w.Apps.SelectedItem) { $w.Apps.ScrollIntoView($w.Apps.SelectedItem) } } finally { $w.Quiet = $false }
     Update-Working
@@ -562,7 +643,7 @@ function Show-Page {
     param([string]$Title, [string]$Sub)
     $w = $script:Ui; $w.Key = ''; $w.Detail = $null; $w.Shared.Watch = ''; $w.Shown = ''; $w.Body.ItemsSource = $null
     $w.Quiet = $true; try { $w.Apps.SelectedItem = $null } finally { $w.Quiet = $false }
-    Show-Head '' '' $Title $Sub ''; foreach ($c in $w.Tabs, $w.Report, $w.Ask, $w.NoteBar, $w.ChangeBar, $w.FeedbackBar) { Set-Visible $c $false }; Update-Working
+    Show-Head '' '' $Title $Sub ''; foreach ($c in $w.Tabs, $w.Logs, $w.Ask, $w.NoteBar, $w.ChangeBar, $w.FeedbackBar, $w.SolutionBar, $w.PageBar) { Set-Visible $c $false }; Update-Working
 }
 
 function Show-FeedbackPage { $w = $script:Ui; Show-Page 'Feedback' "Goes to $script:Author by e-mail, $script:FeedbackTo"; Set-Visible $w.FeedbackBar $true; $w.Scroll.ScrollToTop(); [void]$w.FeedbackText.Focus() }
@@ -577,7 +658,7 @@ function Submit-Feedback {
 
 function Update-Working {
     # The thin moving line: something is running.
-    $w = $script:Ui; $job = $w.Job; $mine = $job -and ($job.Key -eq $w.Key -or $job.Kind -eq 'Known'); $run = $w.Detail -and $w.Detail.Status -eq 'IN PROGRESS'
+    $w = $script:Ui; $job = $w.Job; $mine = $job -and ($job.Key -eq $w.Key -or $job.Kind -in 'Known', 'SelfCheck', 'Overview', 'OverviewExport', 'TestRecord', 'TestRecordExport'); $run = $w.Detail -and $w.Detail.Status -eq 'IN PROGRESS'
     $w.Working.Text = if ($mine) { $script:JobText[$job.Kind] } else { '' }
     $on = [bool]($mine -or $run); if ($on -eq $w.Sliding) { return }; $w.Sliding = $on; Set-Visible $w.Slide $on
     if (-not $on) { $w.Slider.BeginAnimation([Windows.Controls.Canvas]::LeftProperty, $null); return }
@@ -613,11 +694,13 @@ function Receive-Message {
         'Detail' { Show-Detail $d }
         'Result' { $d | Add-Member -NotePropertyName Stamp -NotePropertyValue ([guid]::NewGuid().ToString()); $w.Results[$d.Key] = $d; if ($d.Key -eq $w.Key) { Set-Body } }
         'Changes' { $d | Add-Member -NotePropertyName Stamp -NotePropertyValue ([guid]::NewGuid().ToString()); $d | Add-Member -NotePropertyName Core -NotePropertyValue $(if ($w.Detail) { $w.Detail.Core }); $w.Changes[$d.Key] = $d; if ($d.Key -eq $w.Key) { Set-Body } }
+        'Solution' { $d | Add-Member -NotePropertyName Stamp -NotePropertyValue ([guid]::NewGuid().ToString()); $w.Solutions[$d.Key] = $d; if ($d.Key -eq $w.Key) { Set-Body } }
         'Page' {
             Show-Page $d.Title $d.Sub; $w.Body.ItemsSource = [object[]]@($d.Blocks); $w.Scroll.ScrollToTop()
+            if ($d.PSObject.Properties['Action'] -and $d.Action) { $w.PageAction.Content = $d.Action; $w.PageJob = $d.ActionJob; Set-Visible $w.PageBar $true }
         }
         'Busy' { $w.Job = $d; Update-Working }
-        'Done' { $w.Job = $null; Update-Working }
+        'Done' { $w.Job = $null; if ($d.Kind -eq 'Logs') { $w.Logs.IsEnabled = $true }; Update-Working }
         'Open' { Open-Outside $d }
         'Note' { Show-Hint $d }
         'Notice' { $w.NoticeKey = $d.Key; if (Test-NoticeOn) { [void](Show-Notice $d.Title $d.Text { Show-Front; Show-App $script:Ui.NoticeKey }) } }
@@ -644,12 +727,30 @@ function Open-ToolMenu {
     $w = $script:Ui; $menu = New-Object Windows.Controls.ContextMenu; $menu.Resources = $w.Window.Resources
     $add = { param($text, $action, $checked) $i = New-Object Windows.Controls.MenuItem; $i.Header = $text; $i.IsChecked = [bool]$checked; $i.add_Click($action); [void]$menu.Items.Add($i) }
     & $add 'Known errors' { Send-Job 'Known' '' }
+    & $add 'Device overview' { Send-Job 'Overview' '' }
+    & $add 'Test record' { Send-Job 'TestRecord' '' }
+    & $add 'Open copied logs' { Open-CopiedLog }
+    & $add 'Self-check' { Send-Job 'SelfCheck' '' }
     & $add 'Track own setup' { Open-ConsolePart 't' }
     & $add 'AI help' { Open-ConsolePart 'c' }
     & $add 'Reports folder' { if ($script:Ui.Shared.ReportPath) { Open-Outside $script:Ui.Shared.ReportPath } }
     & $add 'Feedback' { Show-FeedbackPage }
     if (-not $NoNotice) { & $add 'Notifications' { Set-NoticeOn (-not (Test-NoticeOn)); Show-Hint $(if (Test-NoticeOn) { 'Windows notifications are on.' } else { 'Windows notifications are off.' }) } (Test-NoticeOn) }
     $menu.PlacementTarget = $w.More; $menu.Placement = 'Top'; $menu.IsOpen = $true
+}
+
+function Open-CopiedLog {
+    # A folder of "Download logs" or copied Intune logs from another computer opens in a second window. Nothing is changed in it.
+    $w = $script:Ui; $dlg = New-Object Windows.Forms.FolderBrowserDialog; $dlg.Description = 'Choose a folder of Download logs, or a folder with copied Intune logs (AppWorkload.log)'; $dlg.ShowNewFolderButton = $false
+    if ($dlg.ShowDialog() -ne [Windows.Forms.DialogResult]::OK) { return }
+    $dir = $dlg.SelectedPath; $sub = Join-Path $dir 'Intune logs'
+    $path = if (Test-Path -LiteralPath (Join-Path $sub 'AppWorkload.log')) { $sub } elseif (@(Get-ChildItem -LiteralPath $dir -Filter 'AppWorkload*.log' -File -ErrorAction SilentlyContinue).Count -or (Test-Path -LiteralPath (Join-Path $dir 'IntuneManagementExtension.log'))) { $dir } else { '' }
+    if (-not $path) { Show-Hint 'No Intune logs in this folder. Choose the folder that Download logs made, or a folder with AppWorkload.log.'; return }
+    $o = @{}; foreach ($k in $w.Bound.Keys) { if ($k -notin 'AppName', 'View', 'PickFile', 'Once', 'ShowDatabase', 'OpenReport', 'LogPath') { $o[$k] = $w.Bound[$k] } }
+    $o.View = 'Window'; $o.LogPath = $path; $o.LookbackDays = 3650
+    $exe = (Get-Process -Id $PID).Path
+    [void](Start-Process -FilePath $exe -ArgumentList ('-NoProfile -WindowStyle Hidden -Command ' + (ConvertTo-NativeArgument (ConvertTo-ScriptCall $w.Script $o))) -PassThru)
+    Show-Hint 'A second window opens with the copied logs.'
 }
 
 function Open-ConsolePart {
@@ -664,7 +765,7 @@ function New-ToolWindow {
     param([string]$Script, [Collections.IDictionary]$Bound, [string]$Name)
     $win = [Windows.Markup.XamlReader]::Parse($script:WindowXaml)
     $shared = [hashtable]::Synchronized(@{ Stop = $false; Ready = $false; Watch = ''; ChangePath = ''; Recorder = $null; ReportPath = ''; Out = (New-Object 'Collections.Concurrent.ConcurrentQueue[object]'); Jobs = (New-Object 'Collections.Concurrent.ConcurrentQueue[object]') })
-    $w = @{ Window = $win; Handle = [IntPtr]::Zero; Shared = $shared; Workers = @(); Script = $Script; Bound = $Bound; Names = @{}; Results = @{}; Changes = @{}; Asked = @{}; ChangeAsked = @{}; Key = ''; Detail = $null; Shown = ''; Follow = ''; Quiet = $false; Loaded = $false; Job = $null; Sliding = $false; Look = ''; Slow = [datetime]::MinValue; FindAt = $null; HintEnd = $null; LastBeat = $null; NoticeKey = ''; Problems = (New-Object Collections.Generic.List[string]) }
+    $w = @{ Window = $win; Handle = [IntPtr]::Zero; Shared = $shared; Workers = @(); Script = $Script; Bound = $Bound; Names = @{}; Results = @{}; Changes = @{}; Solutions = @{}; PageJob = ''; Asked = @{}; ChangeAsked = @{}; Key = ''; Detail = $null; Shown = ''; Follow = ''; Quiet = $false; Loaded = $false; Job = $null; Sliding = $false; Look = ''; Slow = [datetime]::MinValue; FindAt = $null; HintEnd = $null; LastBeat = $null; NoticeKey = ''; Problems = (New-Object Collections.Generic.List[string]) }
     foreach ($n in [regex]::Matches($script:WindowXaml, '<(\w+) x:Name="(\w+)"')) { $c = $win.FindName($n.Groups[2].Value); if ($c) { $w[$n.Groups[2].Value] = $c } }
     $script:Ui = $w; $win.Title = "$script:Author - Intune App Watch"; $w.Author.Text = $script:Author; Set-WindowLook
 
@@ -675,7 +776,7 @@ function New-ToolWindow {
     $icon = New-ToolIcon 128; $pic = [Windows.Interop.Imaging]::CreateBitmapSourceFromHIcon($icon.Handle, [Windows.Int32Rect]::Empty, [Windows.Media.Imaging.BitmapSizeOptions]::FromEmptyOptions()); $pic.Freeze(); $win.Icon = $pic; $w.Logo.Source = $pic
 
     # One broken click must never close the window.
-    $win.Dispatcher.add_UnhandledException({ param($s, $e) $e.Handled = $true; $script:Ui.Problems.Add($e.Exception.GetBaseException().Message); Show-Hint "This did not work: $($e.Exception.GetBaseException().Message)" })
+    $win.Dispatcher.add_UnhandledException({ param($s, $e) $e.Handled = $true; $script:Ui.Problems.Add($e.Exception.GetBaseException().Message); Write-ToolError 'Window' $e.Exception; Show-Hint "This did not work: $($e.Exception.GetBaseException().Message)" })
     $w.Find.add_TextChanged({ $script:Ui.FindAt = (Get-Date).AddMilliseconds(150) })
     $w.Find.add_PreviewKeyDown({ param($s, $e)
             $v = $script:Ui.Table.DefaultView
@@ -684,8 +785,12 @@ function New-ToolWindow {
             elseif ($e.Key -eq 'Down' -and $v.Count) { $script:Ui.Apps.SelectedIndex = 0; $i = $script:Ui.Apps.ItemContainerGenerator.ContainerFromIndex(0); if ($i) { [void]$i.Focus() }; $e.Handled = $true } })
     $w.Clear.add_Click({ $script:Ui.Find.Text = ''; [void]$script:Ui.Find.Focus() })
     $w.Apps.add_SelectionChanged({ $u = $script:Ui; if (-not $u.Quiet -and $u.Apps.SelectedValue) { Show-App $u.Apps.SelectedValue } })
-    foreach ($c in $w.TabResult, $w.TabStory, $w.TabChanges) { $c.add_Checked({ Set-Body; Request-Change }) }
-    $w.Report.add_Click({ Send-Job 'Report' $script:Ui.Key }); $w.Ask.add_Click({ Send-Job 'Ask' $script:Ui.Key }); $w.List.add_Click({ Send-Job 'List' $script:Ui.Key })
+    foreach ($c in $w.TabResult, $w.TabStory, $w.TabChanges, $w.TabSolution) { $c.add_Checked({ Set-Body; Request-Change; Request-Solution }) }
+    $w.Worked.add_Click({ Set-Visible $script:Ui.Worked $false; Set-Visible $script:Ui.NotHelped $false; Send-Job 'Vote' $script:Ui.Key 'worked' })
+    $w.NotHelped.add_Click({ Set-Visible $script:Ui.Worked $false; Set-Visible $script:Ui.NotHelped $false; Send-Job 'Vote' $script:Ui.Key 'not helped' })
+    $w.AskAi.add_Click({ Set-Visible $script:Ui.AskAi $false; Send-Job 'Ask' $script:Ui.Key }); $w.Sent.add_Click({ Send-Job 'Prompt' $script:Ui.Key })
+    $w.PageAction.add_Click({ if ($script:Ui.PageJob) { Send-Job $script:Ui.PageJob '' } })
+    $w.Logs.add_Click({ $u = $script:Ui; if ($u.Detail) { $u.Logs.IsEnabled = $false; Send-Job 'Logs' $u.Key $u.Detail.Core } }); $w.Ask.add_Click({ Send-Job 'Ask' $script:Ui.Key }); $w.List.add_Click({ Send-Job 'List' $script:Ui.Key })
     $w.Search.add_Click({ Set-Visible $script:Ui.Search $false; Send-Job 'Search' $script:Ui.Key })
     $w.NoteSave.add_Click({ $x = $script:Ui.NoteText.Text.Trim(); if ($x) { Send-Job 'Note' $script:Ui.Key $x; $script:Ui.NoteText.Text = '' } })
     $w.NoteText.add_KeyDown({ param($s, $e) $x = $s.Text.Trim(); if ($e.Key -eq 'Return' -and $x) { Send-Job 'Note' $script:Ui.Key $x; $s.Text = '' } })
@@ -734,41 +839,41 @@ function Show-ToolWindow {
 # SIG # Begin signature block
 # MIIHIwYJKoZIhvcNAQcCoIIHFDCCBxACAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCBTaH7ZWgkM3vgI
-# xLB+rJ+U4iZ0yR7BirYjZFKHhBVNv6CCBBEwggQNMIICdaADAgECAgkA8Mdw4GBD
-# rBQwDQYJKoZIhvcNAQELBQAwKTEnMCUGA1UEAxMeSW50dW5lIEFwcCBXYXRjaCAo
-# c2VsZi1zaWduZWQpMB4XDTI2MTIxMTE0NDI1NVoXDTMxMTIxMjE0NDI1NVowKTEn
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCAqCdpqLYCgww6J
+# 7DeDxppUoAh4gL9NNWgISCBYrbHH86CCBBEwggQNMIICdaADAgECAgkA86de/ZMB
+# UgowDQYJKoZIhvcNAQELBQAwKTEnMCUGA1UEAxMeSW50dW5lIEFwcCBXYXRjaCAo
+# c2VsZi1zaWduZWQpMB4XDTI2MTIxMTE3MDcyMFoXDTMxMTIxMjE3MDcyMFowKTEn
 # MCUGA1UEAxMeSW50dW5lIEFwcCBXYXRjaCAoc2VsZi1zaWduZWQpMIIBojANBgkq
-# hkiG9w0BAQEFAAOCAY8AMIIBigKCAYEAx7vRFW3SVmpb6MMMnEbR5qwnjDOu0nRo
-# F5Z6xmpUE8586OPhSVUorzpZMGhIj22RW79oqfrIhXjmKCQ5XkKc9U5SUE3SSjcC
-# 8ZmBuLBeSK4N5ZOqaVrqwJbq5X8McbpMXx7fs44se0wiQGDYQ1yCLOY+E/O/gNdV
-# QFmLs91iQRBrxLnlxjfSRYEfqNHDyy4FtYIi8kW8uclIjI0vn9idJ4KhlSzYSCt8
-# LHfwRVOfkYV0cHIrqxnixgBIHHhFrkIZkJomoLXgS1PrIvKlFh9YZWMuYgE2gYAG
-# xv60PhL88+1bJj8SGLh9ONsZtgLncuX+bI5aUyAVFNxlhU2EtoOqj65n/qE5yXYk
-# x9XH/Es2tvxsnOJ/fZGCXj+54XX153CWWPbjt/3THaKiAYpEleT8TsI7RI8rX0Ll
-# ymW+8F0N79Rw6bHu+Skp+YaCQBH1ZdmO38HAm5ZauERYpgh3gZSSNE/EN7/Tgno0
-# KN0izH6tQt8VIv6l593AhuaQL+4PRfaRAgMBAAGjODA2MAwGA1UdEwEB/wQCMAAw
+# hkiG9w0BAQEFAAOCAY8AMIIBigKCAYEAnfWsf8iN6F9J0zF5qq2vJHa5J8dAGG9A
+# e9+0MkGDaB0RkI5AmHi/i7Dpto8DPMiRneZVGpL0roCejHfc7zzKgxO9dNiY/o2g
+# I8NDlvP7UnacRgAHO1GwRKmCf3uRe+0k8m7Rkbzau8QxHPYMbiOuYmp0CqWAKGLO
+# Mnxy/TGt1cLbVjA5Z+8iF7GsH8O7gtaXvfEuaOnacVfRvJyi0SWR2WZyf7sWlk+V
+# Zop6rGEHhlllVS5aey/Q3muBUOvEy0l2lfBlS29EyMaQnONNaRuWtM5P10AewNud
+# XU7UrUH+Vz5875RnHy44uGExZkjIpiCoyDfNTY797ORLm/Le7jsjRR7iSOBXsY9d
+# xpgN3wc+ug71H+ckeeR49JKUuI7LXvmTFUrHpWJEkHwtSlIbN9jvgMjK6ekG2VIW
+# /tjZ5l5DTSmxLgLJtlqnDUtUtq7pBZ3paQCADHqnslRq5K0mm4mQJs9cr0+D402C
+# L3PiQ2yb8Jbh118loTpme1GHfeKljFF1AgMBAAGjODA2MAwGA1UdEwEB/wQCMAAw
 # DgYDVR0PAQH/BAQDAgeAMBYGA1UdJQEB/wQMMAoGCCsGAQUFBwMDMA0GCSqGSIb3
-# DQEBCwUAA4IBgQBVMf0rjXmuHPZAs8FASCPOBBg5sit3PvwJxlXBwORVZ2LyRAPT
-# ao97YJX7lW3LGtlPB9GXMdvvXWZYW+1LxfbW9gWcNkVNOTBzs7vVmCE1B4s1WnpP
-# 15i4rPG6E0bpMZFGm3P1zkkTZKOZrREc4HESKqM+kEF75Ug1Nkh6QPNfIf6lr+DY
-# QQmHt+jXJaP7PPLqRrus/TDqh7h8i33JH2EFD40+tcWHiaLFKKURaBp89+r5rNFO
-# Bs+AxAGIA+SCDNNORL8jA2w3KsWfwdiV8EFGKYsyxwk3PNHoAv90WmAlMucX1op7
-# X2kGgA8uLgs92iJturiceL/MVnjiEUM96+E/IIn4h3AfwqyeWiq0EoqSQGL86YV+
-# 41UVDPaWxxLeIGVPmbfmqnpDZCSFNpTgHGJ1Sbs01i3opFPtn08jZ52jMfeAn2ks
-# LtscJ1zxkrfJ/oNBILvVvqUeVwqDFhsSKGMVf9o/SsVX+95ZA5aiB/t07xxqWMsP
-# cN2+rWuhQ8ZnLgExggJoMIICZAIBATA2MCkxJzAlBgNVBAMTHkludHVuZSBBcHAg
-# V2F0Y2ggKHNlbGYtc2lnbmVkKQIJAPDHcOBgQ6wUMA0GCWCGSAFlAwQCAQUAoIGE
+# DQEBCwUAA4IBgQCNxtmgOxzaxwNn94VYI65H4+F86Xvu/ql0qqzkx28dkRpAIhb/
+# IepqJHVfUoXhBUOe2+0uLw6c85/rZPyqUMEZUNRyHoYKsBcAs85clu9+4RjW0awt
+# g63rtJ4A/bsyA/xYgshHjGxFTaxBXGcDUCbVtcADCb8EpWq8IeXo1MHWu+deRjS6
+# GoVdr54duNmZhaMXm6+U17n8522uJZRkmiwYomptDwhWM4H0jTzuoVAODjG3C4Z0
+# 30yawIVmXz62LcGCiZgzNrWs20Jds80DstBz26MVKTXvvP0NTo88nVF9buI0gTQV
+# J4BWKMJqBB1EJJCjAEE8E+kwBHGTpqOlZlG2b/1ctXM3GmMypSLIGeAK1s2o+Aps
+# XF7k2sx93iVCf7CJB8+JsGsQlpahflalUhPGeSQjmpRP/Pq7izon/3qO02z81oLb
+# 5JaEEvm4ySaOGgJ/YNKLGwIVVJbffUry/0fcJ80WOXM4bIeeu0+RuqJVCI3i13OJ
+# 3l3RQ+SL32aLSsYxggJoMIICZAIBATA2MCkxJzAlBgNVBAMTHkludHVuZSBBcHAg
+# V2F0Y2ggKHNlbGYtc2lnbmVkKQIJAPOnXv2TAVIKMA0GCWCGSAFlAwQCAQUAoIGE
 # MBgGCisGAQQBgjcCAQwxCjAIoAKAAKECgAAwGQYJKoZIhvcNAQkDMQwGCisGAQQB
 # gjcCAQQwHAYKKwYBBAGCNwIBCzEOMAwGCisGAQQBgjcCARUwLwYJKoZIhvcNAQkE
-# MSIEIEb8XscgMnWIgAePFMLMaDa8uuIne/Us5k3zcSDwltYsMA0GCSqGSIb3DQEB
-# AQUABIIBgGS8c6Bp9Dl976UqaN6zzllGuO/X8enmxhn5V7klUBMP6rV1YcgEV22a
-# 2XyrKopMuC5TklSC2TQugLzs/OoV+jJLul0CfdeXWwvUg7cK5kg6uknKR5nXF5cq
-# QP+v9sMOUTYZITa6QsZ1Xl//HcQZOE9oU6ZGPMnBSQo6gfTrgPyvR/MbJQ7uBlqe
-# m/0lFXRUk9oOys4tk+LjhxuCw3xy4IJey93ejRMHRRrvsb6ZpASNMgG3Konp3ESb
-# 6mPsfPvASjWWg6YsPex1iWDj5No5vD1jUOrg2kO0AgeClfI8biXIL4IUhZee2e5f
-# 42ZcxGPdmcZkD7PkjV4VKxMJHi7XUE/+rpB+JqqnQ0mTe2WeIySpxr6YJNBNcxid
-# WQeg+hcMeo14AdSyvSqQykHOrn8UxNX+uiDB3EXCWUvfJaOc8VNwmUCiy7r6mVXL
-# iwYp9W47OnaQmBvLI1rge7NCHj9fhiYyzzS5FEOd/9TvejtNNJLGmzkbZ0AzRMgr
-# Fn/76dAL8g==
+# MSIEILjwU82zhWlSCgTnwleNpr9FxwAuVCEhAfsaYhrI2wgZMA0GCSqGSIb3DQEB
+# AQUABIIBgHYpAoEaxX8E2vHjS66llffVdUR7AD7Gb0QZDqlScq8JHMUkUgqe4ERg
+# eVwoEDgCbeFZUpFE371ODNtBw41HP9uJD3HaqDkEv2MwkBAK0DhgDibR5QchtBGE
+# Fo+15h7NqdUxWj+83v06SU2T2So5I0oBQhnAt85uVsGUVxfYaibjS5g9FrgROVfO
+# Mxit1LmbBE4UdCVswDfgjgS34mUGC9JbxBWsKXxzimnETM0St2OgzeBcYTgtLaVt
+# 5XkgCLGF44cq40tF4gh5pSgXW25DWbKRMQWuJ9jPM7lhyrQ9hmUikojKJzke/klh
+# +4m40vj+JNMvw76+FIZxdtB9IR6U7kiQO8yNtfFq6AykRQ+oqr488mAG+h0IABpy
+# sBhr8LR3d7eUIImGJgRSX2plHLtfqno5YzjL+kLqrfenKHjhnKs1EqfOc28emDP/
+# 63AFkO+pAAAiStXCeK/56oyuO3teAqqLIs1R4jzoSl9h7NSJoDwfoweiUpTq9Xyo
+# XKp6hJ1EaA==
 # SIG # End signature block

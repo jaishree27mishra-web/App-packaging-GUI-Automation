@@ -13,7 +13,7 @@ function Open-RegKey {
 function Get-ImeRegistryState {
     # Stored result of the app per user. 00000000-... is the device itself.
     param([string]$AppId, [string]$Hive = 'LocalMachine', [string]$Root = 'SOFTWARE\Microsoft\IntuneManagementExtension\Win32Apps')
-    $out = New-Object System.Collections.Generic.List[object]
+    $out = [System.Collections.Generic.List[object]]::new()
     $base = Open-RegKey $Hive $Root
     if (-not $base) { return }
     foreach ($user in $base.GetSubKeyNames()) {
@@ -161,6 +161,26 @@ function Test-DetectionRule {
 }
 
 # ---------------------------------------------------------------- AgentExecutor (detection and requirement scripts)
+function Get-StoreId { param($Policy) $j = ConvertFrom-JsonList "$($Policy.InstallerData)" | Select-Object -First 1; if ($j -and "$($j.PackageIdentifier)" -match '^[\w\.\-\+]+$') { "$($j.PackageIdentifier)" } }
+
+function Get-StoreSearch {
+    # The last search for a Store package in AgentExecutor.log: how many packages were found, and the result.
+    param([string]$LogPath, [string]$PackageId)
+    $last = $null
+    foreach ($f in (Get-ChildItem -LiteralPath $LogPath -Filter 'AgentExecutor*.log' -ErrorAction SilentlyContinue | Sort-Object LastWriteTime)) {
+        $text = Read-SharedText $f.FullName; $run = $null
+        $i = $text.LastIndexOf("package id: $PackageId.`n", [StringComparison]::OrdinalIgnoreCase); if ($i -lt 0) { $i = $text.LastIndexOf("package id: $PackageId.`r`n", [StringComparison]::OrdinalIgnoreCase) }; if ($i -lt 0) { continue }
+        $s = $text.LastIndexOf('AgentExecutor gets invoked', $i, [StringComparison]::Ordinal); if ($s -lt 0) { $s = 0 }
+        $part = $text.Substring($s, [math]::Min($text.Length, $i + 300) - $s)
+        $run = [pscustomobject]@{ Result = ''; Found = $null; Search = '' }
+        if ($part.Substring($i - $s) -match '(?m)^Result: (\w+)') { $run.Result = $Matches[1] }
+        if ($part -match 'Found (\d+) app packages') { $run.Found = [int]$Matches[1] }
+        if ($part -match 'Search result status: (\w+)') { $run.Search = $Matches[1] }
+        $last = $run
+    }
+    return $last
+}
+
 function Get-ScriptRun {
     param([string]$LogPath, [string]$AppId, $Since)
     $files = Get-ChildItem -LiteralPath $LogPath -Filter 'AgentExecutor*.log' -ErrorAction SilentlyContinue | Where-Object { -not $Since -or $_.LastWriteTime -ge $Since } | Sort-Object LastWriteTime
@@ -200,6 +220,16 @@ function Get-MsiFinding {
         while ($out.Lines.Count -gt 12) { $out.Lines.RemoveAt(0) }
     }
     foreach ($l in $lines) { if ($l -match '(?i)Product: .* -- (Error \d+|.*fail|.*not)' -and $out.Lines.Count -lt 15) { $x = $l.Trim(); if (-not $out.Lines.Contains($x)) { $out.Lines.Add($x) }; if (-not $out.Code -and $l -match '-- Error (\d{4,5})') { $out.Code = [int]$Matches[1] } } }
+    # The action that failed, the custom action and its message say more than the error number.
+    $act = ''; $ca = ''; $msg = ''
+    if ($at -ge 0 -and $lines[$at] -match '(?i)Action ended [\d:]+: (\S+?)\.\s') { $act = $Matches[1] }
+    for ($i = [math]::Max(0, $at - 60); $at -ge 0 -and $i -le $at; $i++) {
+        if ($lines[$i] -match '(?i)CustomAction (\S+) returned actual error code (-?\d+)') { $ca = "$($Matches[1]) returned $($Matches[2])" }
+        if ($lines[$i] -match '(?i)\b(Error \d{4,5}\.\s.{10,})$' -and -not $msg) { $msg = $Matches[1].Trim() }
+    }
+    $out | Add-Member -NotePropertyName Action -NotePropertyValue $act; $out | Add-Member -NotePropertyName CustomAction -NotePropertyValue $ca
+    $out | Add-Member -NotePropertyName Detail -NotePropertyValue ((@($(if ($act) { "Failed action: $act." }), $(if ($ca) { "Custom action $ca." }), $(if ($msg) { "Message: $($msg.Substring(0, [math]::Min(300, $msg.Length)))" })) | Where-Object { $_ }) -join ' ')
+    $out | Add-Member -NotePropertyName Installer -NotePropertyValue 'Windows Installer (MSI)'; $out | Add-Member -NotePropertyName Phase -NotePropertyValue $act; $out | Add-Member -NotePropertyName Command -NotePropertyValue ''
     return $out
 }
 
@@ -215,31 +245,47 @@ function Get-CmLogFinding {
     return $out
 }
 
+function Get-LogFileTree {
+    # Log files of a folder and its subfolders up to a depth. Links to other folders are not followed.
+    param([string]$Folder, [int]$Depth = 3, [int]$Max = 3000)
+    $list = [System.Collections.Generic.List[object]]::new(); $todo = New-Object System.Collections.Generic.Queue[object]; $todo.Enqueue(@($Folder, 0))
+    while ($todo.Count -and $list.Count -lt $Max) {
+        $x = $todo.Dequeue(); $d = [IO.DirectoryInfo]$x[0]
+        try {
+            foreach ($f in $d.EnumerateFiles()) { if ($f.Extension -in '.log', '.txt') { $list.Add($f) }; if ($list.Count -ge $Max) { break } }
+            if ($x[1] -lt $Depth) { foreach ($s in $d.EnumerateDirectories()) { if (-not ($s.Attributes -band [IO.FileAttributes]::ReparsePoint)) { $todo.Enqueue(@($s.FullName, $x[1] + 1)) } } }
+        } catch { Write-Verbose "Folder not readable: $($d.FullName)" }
+    }
+    return $list.ToArray()
+}
 function Get-PackageLog {
-    # Installer logs (MSI, PSADT, own logs) that belong to this app: same time window, app ID, setup file or name.
-    param($State, [string]$LogPath, [string[]]$ExtraPath, $From, $To)
+    # Installer logs (MSI, PSADT, Inno Setup, WiX Burn, own logs) that belong to this app: same time window, app ID, setup file or name.
+    # The installer log folders are searched with their subfolders, because PSAppDeployToolkit and others can write there.
+    # TempPath: folders like C:\Windows\Temp, where only the top level is read and only files from the time of the attempt count.
+    param($State, [string]$LogPath, [string[]]$ExtraPath, $From, $To, [string[]]$TempPath = @())
     $tokens = Get-NameToken $State.Name; $setup = [IO.Path]::GetFileName("$($State.Policy.SetUpFilePath)")
     $generic = $setup -match '(?i)^(setup|install|deploy-application|invoke-appdeploytoolkit)\.\w+$'
-    $files = foreach ($dir in (@($LogPath) + @($ExtraPath))) {
+    $files = foreach ($dir in (@($LogPath) + @($ExtraPath) + @($TempPath))) {
         if ($dir -and (Test-Path -LiteralPath $dir)) {
-            Get-ChildItem -LiteralPath $dir -File -ErrorAction SilentlyContinue | Where-Object { $_.Extension -in '.log', '.txt' -and ($script:ImeLogNames -notcontains ($_.BaseName -replace '-\d{8}-\d{6}$', '')) }
+            $deep = if ($dir -eq $LogPath -or $TempPath -contains $dir) { 0 } else { 3 }
+            Get-LogFileTree $dir $deep | Where-Object { $script:ImeLogNames -notcontains ($_.BaseName -replace '-\d{8}-\d{6}$', '') -and ($TempPath -notcontains $dir -or ($From -and $_.LastWriteTime -ge $From.AddMinutes(-2))) }
         }
     }
+    $seen = @{}
     foreach ($f in ($files | Sort-Object LastWriteTime -Descending)) {
+        if ($seen[$f.FullName]) { continue }; $seen[$f.FullName] = $true
         $inTime = $From -and $f.LastWriteTime -ge $From.AddMinutes(-2) -and (-not $To -or $f.LastWriteTime -le $To.AddMinutes(10))
         $score = Get-TokenScore $tokens $f.BaseName
         if (-not $inTime -and ($From -or $score -lt 0.6)) { continue }
         $text = Read-SharedText $f.FullName 8MB
         $linked = $score -ge 0.6 -or $text.IndexOf($State.Id, [StringComparison]::OrdinalIgnoreCase) -ge 0 -or ($setup -and -not $generic -and $text.IndexOf($setup, [StringComparison]::OrdinalIgnoreCase) -ge 0)
         if (-not $linked) { continue }
-        $find = if ($text.IndexOf('<![LOG[', [StringComparison]::Ordinal) -ge 0) { Get-CmLogFinding $text }
-        elseif ($text -match 'MSI \([cs]\)|MainEngineThread|=== (Verbose )?(L|l)ogging started') { Get-MsiFinding $text }
-        else {
-            $hits = @($text -split "`r?`n" | Where-Object { $_ -match '(?i)\b(error|failed|failure|exception|denied|fatal)\b' -and $_ -notmatch '(?i)\b(0 errors?|no errors?|error(s)?\s*[:=]\s*0)\b' } | Select-Object -Last 8 | ForEach-Object { $_.Trim() })
-            $l = New-Object System.Collections.Generic.List[string]; foreach ($h in $hits) { $l.Add($h) }
-            [pscustomobject]@{ Kind = 'Installer log'; Code = $null; ExitCode = $null; Lines = $l }
-        }
-        [pscustomobject]@{ File = $f.FullName; Name = $f.Name; Time = $f.LastWriteTime; InWindow = [bool]$inTime; Kind = $find.Kind; Code = $find.Code; ExitCode = $find.ExitCode; Lines = $find.Lines.ToArray(); Files = @($(if ($inTime) { Get-LogSuspect $text $find.Kind $f.Name })) }
+        $find = Get-InstallerFinding $text $f.Name
+        $lines = [regex]::Matches($text, "`n").Count + 1
+        $errs = @($text -split "`r?`n" | Where-Object { $_ -match '(?i)\b(error|failed|failure|exception|denied|fatal)\b|return value 3|type="3"' -and $_ -notmatch '(?i)\b(0 errors?|no errors?|error(s)?\s*[:=]\s*0)\b' }).Count
+        [pscustomobject]@{ File = $f.FullName; Name = $f.Name; Time = $f.LastWriteTime; InWindow = [bool]$inTime; Kind = $find.Kind; Code = $find.Code; ExitCode = $find.ExitCode; Lines = $find.Lines.ToArray(); Files = @($(if ($inTime) { Get-LogSuspect $text $find.Kind $f.Name }))
+            LineCount = $lines; ErrorCount = $errs; Installer = $find.Installer; Detail = $find.Detail; Phase = $find.Phase; Command = $find.Command
+            Action = $(if ($find.PSObject.Properties['Action']) { $find.Action } else { '' }); CustomAction = $(if ($find.PSObject.Properties['CustomAction']) { $find.CustomAction } else { '' }) }
     }
 }
 
@@ -270,7 +316,7 @@ function Get-RelatedEvent {
     $tokens = Get-NameToken $State.Name; $keys = New-Object System.Collections.Generic.List[string]; $keys.Add($State.Id)
     $setup = [IO.Path]::GetFileName("$($State.Policy.SetUpFilePath)"); if ($setup) { $keys.Add($setup) }
     foreach ($m in [regex]::Matches("$($State.Policy.DetectionRule) $($State.Policy.InstallCommandLine)", '\{[0-9A-Fa-f-]{36}\}')) { $keys.Add($m.Value) }
-    $seen = @{}; $missing = New-Object System.Collections.Generic.List[string]; $list = New-Object System.Collections.Generic.List[object]
+    $seen = @{}; $missing = New-Object System.Collections.Generic.List[string]; $none = New-Object System.Collections.Generic.List[string]; $list = [System.Collections.Generic.List[object]]::new()
     foreach ($src in $script:EventSources) {
         $f = @{ LogName = $src.Log; StartTime = $From; EndTime = $To }
         if ($src.Level) { $f.Level = $src.Level }; if ($src.Id) { $f.Id = $src.Id }; if ($src.Provider) { $f.ProviderName = $src.Provider }
@@ -282,7 +328,12 @@ function Get-RelatedEvent {
             }
             else { $ev = @(Get-WinEvent -FilterHashtable $f -MaxEvents 150 -ErrorAction Stop) }
         }
-        catch { if ($_.FullyQualifiedErrorId -notmatch 'NoMatching(Events|Providers)Found') { if (-not $missing.Contains($src.Label)) { $missing.Add($src.Label) } } }
+        catch {
+            # "No events" is fine. A log that does not exist on this Windows is not the same as one that cannot be read.
+            $kind = Get-EventProblemKind $_
+            if ($kind -eq 'Missing') { if (-not $none.Contains($src.Label)) { $none.Add($src.Label) } }
+            elseif ($kind -eq 'Unreadable') { if (-not $missing.Contains($src.Label)) { $missing.Add($src.Label) } }
+        }
         foreach ($e in $ev) {
             $id = "$($e.LogName)|$($e.RecordId)"; if ($seen[$id]) { continue }; $seen[$id] = $true
             $msg = "$($e.Message)" -replace '\s+', ' '; if ($src.Match -and $msg -notmatch $src.Match) { continue }
@@ -294,7 +345,7 @@ function Get-RelatedEvent {
             $list.Add([pscustomobject]@{ Time = $e.TimeCreated; Log = $src.Label; Id = $e.Id; Level = "$($e.LevelDisplayName)"; Provider = "$($e.ProviderName)"; Data = $data; Message = $msg; Related = $rel; Block = [bool]$src.Block })
         }
     }
-    [pscustomobject]@{ Events = @($list | Sort-Object Time); NotReadable = $missing.ToArray() }
+    [pscustomobject]@{ Events = @($list | Sort-Object Time); NotReadable = $missing.ToArray(); NotThere = $none.ToArray() }
 }
 
 # ---------------------------------------------------------------- overview of every log in the IME folder
@@ -304,56 +355,57 @@ function Get-LogCoverage {
         $base = $f.BaseName -replace '-\d{8}-\d{6}$', ''
         if ($script:ImeLogNames -notcontains $base) { continue }
         if ($From -and $f.LastWriteTime -lt $From) { continue }
-        $n = 0; $app = 0; $err = New-Object System.Collections.Generic.List[string]
+        $n = 0; $app = 0; $bad = 0; $err = New-Object System.Collections.Generic.List[string]
         foreach ($m in $script:EntryRx.Matches((Read-SharedText $f.FullName 4MB))) {
             $t = ConvertTo-LogTime $m.Groups['d'].Value $m.Groups['t'].Value
             if (-not $t -or ($From -and $t -lt $From) -or ($To -and $t -gt $To)) { continue }
             $n++; $msg = $m.Groups['m'].Value
             if ($msg.IndexOf($State.Id, [StringComparison]::OrdinalIgnoreCase) -ge 0) { $app++ }
+            if ($m.Groups['y'].Value -eq '3') { $bad++ }
             if ($m.Groups['y'].Value -eq '3' -and $err.Count -lt 5) { $line = (($msg -split "`n")[0]).Trim(); $line = $line.Substring(0, [math]::Min(220, $line.Length)); if (-not $err.Contains($line)) { $err.Add($line) } }
         }
-        [pscustomobject]@{ File = $f.Name; Entries = $n; ForApp = $app; Errors = $err.ToArray() }
+        [pscustomobject]@{ File = $f.Name; Entries = $n; ForApp = $app; Errors = $err.ToArray(); ErrorCount = $bad }
     }
 }
 
 # SIG # Begin signature block
 # MIIHIwYJKoZIhvcNAQcCoIIHFDCCBxACAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCBMw/JuTWT75fDH
-# npuRIckATr3RcNNJSgXOrjUYrqBCPqCCBBEwggQNMIICdaADAgECAgkA8Mdw4GBD
-# rBQwDQYJKoZIhvcNAQELBQAwKTEnMCUGA1UEAxMeSW50dW5lIEFwcCBXYXRjaCAo
-# c2VsZi1zaWduZWQpMB4XDTI2MTIxMTE0NDI1NVoXDTMxMTIxMjE0NDI1NVowKTEn
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCDL7d2opXq8Wdpv
+# GUe01rcLqxFcXukHSnyS3cLE8c1aLKCCBBEwggQNMIICdaADAgECAgkA86de/ZMB
+# UgowDQYJKoZIhvcNAQELBQAwKTEnMCUGA1UEAxMeSW50dW5lIEFwcCBXYXRjaCAo
+# c2VsZi1zaWduZWQpMB4XDTI2MTIxMTE3MDcyMFoXDTMxMTIxMjE3MDcyMFowKTEn
 # MCUGA1UEAxMeSW50dW5lIEFwcCBXYXRjaCAoc2VsZi1zaWduZWQpMIIBojANBgkq
-# hkiG9w0BAQEFAAOCAY8AMIIBigKCAYEAx7vRFW3SVmpb6MMMnEbR5qwnjDOu0nRo
-# F5Z6xmpUE8586OPhSVUorzpZMGhIj22RW79oqfrIhXjmKCQ5XkKc9U5SUE3SSjcC
-# 8ZmBuLBeSK4N5ZOqaVrqwJbq5X8McbpMXx7fs44se0wiQGDYQ1yCLOY+E/O/gNdV
-# QFmLs91iQRBrxLnlxjfSRYEfqNHDyy4FtYIi8kW8uclIjI0vn9idJ4KhlSzYSCt8
-# LHfwRVOfkYV0cHIrqxnixgBIHHhFrkIZkJomoLXgS1PrIvKlFh9YZWMuYgE2gYAG
-# xv60PhL88+1bJj8SGLh9ONsZtgLncuX+bI5aUyAVFNxlhU2EtoOqj65n/qE5yXYk
-# x9XH/Es2tvxsnOJ/fZGCXj+54XX153CWWPbjt/3THaKiAYpEleT8TsI7RI8rX0Ll
-# ymW+8F0N79Rw6bHu+Skp+YaCQBH1ZdmO38HAm5ZauERYpgh3gZSSNE/EN7/Tgno0
-# KN0izH6tQt8VIv6l593AhuaQL+4PRfaRAgMBAAGjODA2MAwGA1UdEwEB/wQCMAAw
+# hkiG9w0BAQEFAAOCAY8AMIIBigKCAYEAnfWsf8iN6F9J0zF5qq2vJHa5J8dAGG9A
+# e9+0MkGDaB0RkI5AmHi/i7Dpto8DPMiRneZVGpL0roCejHfc7zzKgxO9dNiY/o2g
+# I8NDlvP7UnacRgAHO1GwRKmCf3uRe+0k8m7Rkbzau8QxHPYMbiOuYmp0CqWAKGLO
+# Mnxy/TGt1cLbVjA5Z+8iF7GsH8O7gtaXvfEuaOnacVfRvJyi0SWR2WZyf7sWlk+V
+# Zop6rGEHhlllVS5aey/Q3muBUOvEy0l2lfBlS29EyMaQnONNaRuWtM5P10AewNud
+# XU7UrUH+Vz5875RnHy44uGExZkjIpiCoyDfNTY797ORLm/Le7jsjRR7iSOBXsY9d
+# xpgN3wc+ug71H+ckeeR49JKUuI7LXvmTFUrHpWJEkHwtSlIbN9jvgMjK6ekG2VIW
+# /tjZ5l5DTSmxLgLJtlqnDUtUtq7pBZ3paQCADHqnslRq5K0mm4mQJs9cr0+D402C
+# L3PiQ2yb8Jbh118loTpme1GHfeKljFF1AgMBAAGjODA2MAwGA1UdEwEB/wQCMAAw
 # DgYDVR0PAQH/BAQDAgeAMBYGA1UdJQEB/wQMMAoGCCsGAQUFBwMDMA0GCSqGSIb3
-# DQEBCwUAA4IBgQBVMf0rjXmuHPZAs8FASCPOBBg5sit3PvwJxlXBwORVZ2LyRAPT
-# ao97YJX7lW3LGtlPB9GXMdvvXWZYW+1LxfbW9gWcNkVNOTBzs7vVmCE1B4s1WnpP
-# 15i4rPG6E0bpMZFGm3P1zkkTZKOZrREc4HESKqM+kEF75Ug1Nkh6QPNfIf6lr+DY
-# QQmHt+jXJaP7PPLqRrus/TDqh7h8i33JH2EFD40+tcWHiaLFKKURaBp89+r5rNFO
-# Bs+AxAGIA+SCDNNORL8jA2w3KsWfwdiV8EFGKYsyxwk3PNHoAv90WmAlMucX1op7
-# X2kGgA8uLgs92iJturiceL/MVnjiEUM96+E/IIn4h3AfwqyeWiq0EoqSQGL86YV+
-# 41UVDPaWxxLeIGVPmbfmqnpDZCSFNpTgHGJ1Sbs01i3opFPtn08jZ52jMfeAn2ks
-# LtscJ1zxkrfJ/oNBILvVvqUeVwqDFhsSKGMVf9o/SsVX+95ZA5aiB/t07xxqWMsP
-# cN2+rWuhQ8ZnLgExggJoMIICZAIBATA2MCkxJzAlBgNVBAMTHkludHVuZSBBcHAg
-# V2F0Y2ggKHNlbGYtc2lnbmVkKQIJAPDHcOBgQ6wUMA0GCWCGSAFlAwQCAQUAoIGE
+# DQEBCwUAA4IBgQCNxtmgOxzaxwNn94VYI65H4+F86Xvu/ql0qqzkx28dkRpAIhb/
+# IepqJHVfUoXhBUOe2+0uLw6c85/rZPyqUMEZUNRyHoYKsBcAs85clu9+4RjW0awt
+# g63rtJ4A/bsyA/xYgshHjGxFTaxBXGcDUCbVtcADCb8EpWq8IeXo1MHWu+deRjS6
+# GoVdr54duNmZhaMXm6+U17n8522uJZRkmiwYomptDwhWM4H0jTzuoVAODjG3C4Z0
+# 30yawIVmXz62LcGCiZgzNrWs20Jds80DstBz26MVKTXvvP0NTo88nVF9buI0gTQV
+# J4BWKMJqBB1EJJCjAEE8E+kwBHGTpqOlZlG2b/1ctXM3GmMypSLIGeAK1s2o+Aps
+# XF7k2sx93iVCf7CJB8+JsGsQlpahflalUhPGeSQjmpRP/Pq7izon/3qO02z81oLb
+# 5JaEEvm4ySaOGgJ/YNKLGwIVVJbffUry/0fcJ80WOXM4bIeeu0+RuqJVCI3i13OJ
+# 3l3RQ+SL32aLSsYxggJoMIICZAIBATA2MCkxJzAlBgNVBAMTHkludHVuZSBBcHAg
+# V2F0Y2ggKHNlbGYtc2lnbmVkKQIJAPOnXv2TAVIKMA0GCWCGSAFlAwQCAQUAoIGE
 # MBgGCisGAQQBgjcCAQwxCjAIoAKAAKECgAAwGQYJKoZIhvcNAQkDMQwGCisGAQQB
 # gjcCAQQwHAYKKwYBBAGCNwIBCzEOMAwGCisGAQQBgjcCARUwLwYJKoZIhvcNAQkE
-# MSIEIPjD3i9//qx+qTvfHeqCGuaVIhIJuIZCFG9TlA/N4ku8MA0GCSqGSIb3DQEB
-# AQUABIIBgL8yy3ZQXAJMi/FJk3Om3xS0a2iB59RrQ6JqkO9GnNHrnm2E54LS+Zc1
-# 5DwaVsl4j6t71yyd1WRGB4HzCbAM0zQHqEFsmuCh/NOzgSQOzxu7Y0VqgA5lkM8w
-# 6o1Jt3HOtpvI+39HlL0y+FkrNVEPsvZMAiG+mENcAlQulk68NOXV/IsWjeFlp1Ld
-# 5j/7KmNfNvNTIEQDkSUqtR4HAduRSjR5PX52ZpWD/lT4xse04QQmia0mDrtvyl/B
-# ap1IXpTPqcrQoFd1DO+sPoZw6uETOMXaCS29wkXhSEa+JhSfNVpCh9sYovGmtlVm
-# 3M3nqbIWR+o6E/QoxkdlcS3i2iaBtGBnJakabv9F9KTIbmaFFipyVUJoDXIJ2mDA
-# V+Zdgxyf7WhUZNIIPPtUvJpXc9uBwOmn3Wym0UOnXHMx79swFKtph9ttT6l3RXZb
-# /PkqHWkDll+MY/gYIJwJ8dr3HKFkjzXgmZTJcAlSHdeopeVUabL93TeQ6cSRedO8
-# IeedpPdpfQ==
+# MSIEIAjg1JK0bVP9ovY6smS8t0W9axxVCRZ/ZjvU0yTNmEW0MA0GCSqGSIb3DQEB
+# AQUABIIBgJLlQmxOvCfUoU/lnbCOSNXycGZ9d3JkWJwz7QG5P7J/UJHIrUsqZ+hu
+# jPC9CpXHHeqU479R3o8bCCSfVak0ZZ8Kh8b2+FwIsgm8uSZswyGjvsYitijGahWR
+# trXCt3E4BVD+l3lauZBjIxp75yXeDtz75VBL8NDuUs8YCJXCLaqKF3JS9LfIEtoY
+# b1BhTeMJuZ0h+Ynx/qQlg/ZTadR2irPXlnUInCoDrYSGnLSKkpkjvTKsw+N+D6zK
+# YD+m3WP7sT8fthgPVAYzKAGeL/8F2V+geHEagi+clOfOKzin5wW0fKQtQrkoYMbM
+# eNMPni6jRIj5e49WyO5fIpQqmXPiO3b/8U901j8Cp0q8whCxpVKbWTL9Fvu9OHzm
+# opJj8Flms8WuSvBmAhuCatwO84nMnStksuRQzozAKMesrhfG/xe7+mTm2nAk+G0o
+# +9b2qVFCDrXQmupy+qE+EqY9wH6gooJBPSCStDtUGI1VfrnZoleYRRbv2DXWEemi
+# p//6UWpJDw==
 # SIG # End signature block

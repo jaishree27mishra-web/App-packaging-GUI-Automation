@@ -7,6 +7,7 @@ BeforeAll {
     # The tests never touch the Copilot settings of the user.
     function Get-CopilotFolder { Join-Path $TestDrive 'copilot-profile' }
     function Get-LocalAiFile { Join-Path $TestDrive 'ai-profile\localai.json' }
+    $script:ToolLogFile = Join-Path $TestDrive 'tool-errors.log'
     function Get-Result {
         # Full path of a copied log folder: load, replay, verdict.
         param([string]$Folder, [string]$Name = 'contoso', [datetime]$Now = '2026-12-10 12:00:00')
@@ -77,14 +78,87 @@ Describe 'Feedback by e-mail' {
     }
 }
 
+Describe 'Apps of Configuration Manager' {
+    BeforeAll {
+        $script:Dt = '44444444-dddd-4ddd-8ddd-444444444444'; $script:Ref = "ScopeId_55555555-EEEE-4EEE-8EEE-555555555555/DeploymentType_$Dt"
+        function Get-CmStart { param($Action = 'Install', $Content = 'C:\WINDOWS\ccmcache\1', $Name = 'Contoso Launcher', $Command = 'setup.exe /s') "+++ Starting $Action enforcement for App DT `"$Name`" ApplicationDeliveryType - $Ref, Revision - 3, ContentPath - $Content, Execution Context - System"; "    App enforcement environment: `r`n`tContext: Machine`r`n`tCommand line: $Command`r`n`tAllow user interaction: No`r`n`tUI mode: 1`r`n`tContent path: $Content`r`n`tWorking directory: " }
+        $script:CmWait = '    Waiting for process 4711 to finish.  Timeout = 120 minutes.'; $script:CmYes = "+++ Discovered application [AppDT Id: $Ref, Revision: 3]"; $script:CmNo = "+++ Application not discovered. [AppDT Id: $Ref, Revision: 3]"
+        $script:CmOk = @('    Process 4711 terminated with exitcode: 0', '    Looking for exit code 0 in exit codes table...', '    Matched exit code 0 to a Success entry in exit codes table.')
+        $script:CmEnd = "++++++ App enforcement completed (21 seconds) for App DT `"Contoso Launcher`" [$Ref], Revision: 3, User SID: ] ++++++"
+        function Get-CmResult { param([string[]]$Steps) $d = Join-Path $TestDrive ([guid]::NewGuid()); [void](New-FakeLog $d $Steps -File 'AppEnforce.log' -NoPolicy); $s = New-Session $d 30; $st = Get-AppState $s $Dt; [pscustomobject]@{ Folder = $d; Session = $s; State = $st; Verdict = (Get-Verdict $st ([datetime]'2026-12-10 10:05:00')) } }
+    }
+    It 'shows an installation' {
+        $r = Get-CmResult ((Get-CmStart) + $CmNo + $CmWait + '+30' + $CmOk + $CmYes + $CmEnd); $r.Verdict.Status | Should -Be 'SUCCESS'; $r.Verdict.Headline | Should -Be 'App was installed'; $r.Verdict.Tested | Should -BeTrue
+        $l = New-LiveList $r.Session 7; $l.Rows[$Dt].Name | Should -Be 'Contoso Launcher'; $l.Rows[$Dt].Seen | Should -Contain 'SCCM'; @(Get-Installation $l $Dt).Count | Should -Be 1
+        @(Find-App 'launcher' $r.Session.Policies).Count | Should -Be 1; (Get-LiveDetail $l $Dt).Meta | Should -Match '^Configuration Manager'
+    }
+    It 'says that a repair is not an installation, with the command' {
+        $r = Get-CmResult ((Get-CmStart 'Repair' '' -Command 'launcher.exe') + $CmYes + $CmWait + $CmOk + $CmYes + $CmEnd); $r.Verdict.Headline | Should -Be 'App was repaired'; $w = $r.Verdict.Why -join ' '
+        $w | Should -Match 'not a new installation.*launcher\.exe.*Nothing was downloaded'; $w | Should -Not -Match 'Intune'
+    }
+    It 'an unknown exit code is a failure, also when the app was there before' {
+        $r = Get-CmResult ((Get-CmStart 'Repair') + $CmYes + $CmWait + '    Process 4711 terminated with exitcode: 1603' + '!    Unmatched exit code (1603) is considered an execution failure.' + $CmEnd)
+        $r.Verdict.Status | Should -Be 'FAILED'; $r.Verdict.Code.Win32 | Should -Be 1603; $r.Verdict.Why -join ' ' | Should -Match 'Configuration Manager treats it as failed'
+    }
+    It 'success without detection is a failure with the code of Configuration Manager' { $r = Get-CmResult ((Get-CmStart) + $CmNo + $CmWait + $CmOk + $CmNo + $CmEnd); $r.Verdict.Status | Should -Be 'FAILED'; $r.Verdict.Code.Hex | Should -Be '0x87D00324' }
+    It 'shows an uninstallation' { $r = Get-CmResult ((Get-CmStart 'Uninstall') + $CmYes + $CmWait + $CmOk + $CmNo + $CmEnd); $r.Verdict.Status | Should -Be 'SUCCESS'; $r.Verdict.Headline | Should -Be 'App was removed' }
+    It 'knows a restart code' { $r = Get-CmResult ((Get-CmStart) + $CmNo + $CmWait + '    Process 4711 terminated with exitcode: 3010' + '    Matched exit code 3010 to a PendingSoftReboot entry in exit codes table.' + $CmYes + $CmEnd); $r.Verdict.Headline | Should -Be 'App was installed, restart needed' }
+    It 'an app that is already there is not counted as an installation' { $r = Get-CmResult ((Get-CmStart) + $CmYes + $CmEnd); $r.State.Attempts.Count | Should -Be 0; $r.Verdict.Headline | Should -Match 'did not need to run' }
+    It 'follows an installation live, and after a restart of the client in another thread' {
+        $r = Get-CmResult ((Get-CmStart) + $CmNo + $CmWait); $r.Verdict.Status | Should -Be 'IN PROGRESS'; $r.Verdict.Stage | Should -Be 'Installer'; $l = New-LiveList $r.Session 7
+        $x = New-Object Text.StringBuilder; foreach ($m in @('    Reconnecting to - Process Id: 4711, MaxRunTime: 7200000', $CmWait) + $CmOk + $CmYes + $CmEnd) { [void]$x.Append("<![LOG[$m]LOG]!><time=`"10:03:00.000-330`" date=`"12-10-2026`" component=`"AppEnforce`" context=`"`" type=`"1`" thread=`"99`" file=`"a.cpp:1`">`r`n") }
+        [IO.File]::AppendAllText("$($r.Folder)\AppEnforce.log", $x.ToString()); Update-LiveList $l | Should -Contain $Dt; $l.Rows[$Dt].Status | Should -Be 'SUCCESS'; $r.State.Attempts[0].Runs.Count | Should -Be 1
+    }
+    It 'takes the name of the application, as in the Company Portal' {
+        $r = Get-CmResult ((Get-CmStart) + $CmNo + $CmWait); $r.Session.Live = $true; $script:Dts = @{ 'Contoso Launcher Pack 2.0' = 'x/DeploymentType_99999999-dddd-4ddd-8ddd-444444444444'; 'Contoso Launcher 2.0.0' = $Ref }
+        Mock Get-CmApp { foreach ($k in $Dts.Keys) { New-Object Microsoft.Management.Infrastructure.CimInstance 'Fake' | Add-Member -NotePropertyName Name -NotePropertyValue $k -PassThru } }
+        Mock Get-CimInstance { [pscustomobject]@{ AppDTs = @([pscustomobject]@{ Id = $Dts[$InputObject.Name] }) } }; Set-CmName $r.Session $r.State; $r.State.Name | Should -Be 'Contoso Launcher 2.0.0'
+    }
+    It 'never keeps a password of an install command' {
+        $r = Get-CmResult ((Get-CmStart -Command 'setup.exe -PSK abc123== /password:geheim /s') + $CmNo + $CmWait + $CmOk + $CmYes + $CmEnd); $an = Invoke-Analysis $r.Session $r.State $r.Verdict
+        $f = (Save-LogFolder $r.Session 'x' $an '' @() "$($r.Folder)\out").Path; $all = (Get-ChildItem $f -Recurse -File | ForEach-Object { Get-Content -LiteralPath $_.FullName -Raw }) -join "`n"
+        $all | Should -Match 'SECRET'; $all | Should -Not -Match 'abc123|geheim'; $all | Should -Match 'LOGS AND SOLUTION' -Because 'the tab Logs & solution also works for Configuration Manager apps'
+        $sol = Get-Solution $an; $sol.Logs.Name | Should -Contain 'AppEnforce.log'; "$(Get-SolutionText $sol)" | Should -Not -Match 'abc123|geheim'; Get-Content "$f\Information.txt" -Raw | Should -Match 'Installed by: +Configuration Manager'; Test-Path "$f\Configuration Manager logs\AppEnforce.log" | Should -BeTrue
+    }
+}
+
+Describe 'Download logs' {
+    BeforeAll {
+        $script:base = Join-Path $TestDrive 'bundle'; $logs = "$base\logs"; [void](New-FakeLog $logs (@($Begin) + $Run + '[Win32App] lpExitCode 1603' + $Failed))
+        Set-Content "$logs\Contoso_Reader_1.0_Install.log" 'error: something failed'; Set-Content "$logs\Northwind_Viewer_Install.log" 'another app'
+        $r = Get-Result $logs; $script:ses = $r.Session; $script:an = Invoke-Analysis $r.Session $r.State $r.Verdict
+        $hold = [IO.File]::Open("$logs\AppWorkload.log", 'Open', 'ReadWrite', 'ReadWrite')
+        try { $script:res = Save-LogFolder $ses 'Contoso Reader: 1.0 / "x"' $an '' @("$logs\gone.log") "$base\desk" } finally { $hold.Dispose() }
+    }
+    It 'puts everything in one new folder' {
+        Split-Path $res.Path | Should -Be "$base\desk"; Split-Path $res.Path -Leaf | Should -Match '^Contoso_Reader_1\.0_x_logs_\d{8}-\d{6}$'
+        Get-Content "$($res.Path)\Report.html" -Raw | Should -Match 'Contoso Reader 1\.0'; Get-Content "$($res.Path)\Information.txt" -Raw | Should -Match '(?s)Jaishree.*FAILED.*Not included'
+    }
+    It 'copies a log that Intune is writing to, byte by byte' { (Get-FileHash "$($res.Path)\Intune logs\AppWorkload.log").Hash | Should -Be (Get-FileHash "$base\logs\AppWorkload.log").Hash }
+    It 'takes the installer logs of this app only' { (Get-ChildItem "$($res.Path)\Installer logs").Name | Should -Be 'Contoso_Reader_1.0_Install.log' }
+    It 'says what is missing' { $res.Missing.Count | Should -Be 1; $res.Missing[0] | Should -Match '^gone\.log' }
+    It 'does not read this computer for logs of another device' { Test-Path "$($res.Path)\Installed programs.csv" | Should -BeFalse; Test-Path "$($res.Path)\Event logs" | Should -BeFalse }
+    It 'keeps paths short enough for Windows Explorer' {
+        $deep = Join-Path $base ('d' * 60); $f = Join-Path $base "$('n' * 120).log"; Set-Content -LiteralPath $f 'a'; Copy-LogFile $f $deep | Should -BeNullOrEmpty; Copy-LogFile $f $deep | Should -BeNullOrEmpty
+        $all = @(Get-ChildItem -LiteralPath $deep); $all.Count | Should -Be 2; ($all | ForEach-Object { $_.FullName.Length } | Measure-Object -Maximum).Maximum | Should -BeLessThan 260
+    }
+    It 'saves event logs that the Event Viewer can open' {
+        $miss = @(Export-EventFile "$base\ev" 1); $miss | Should -Not -Contain 'Event log Application'; { Get-WinEvent -ListLog Application -ErrorAction Stop } | Should -Not -Throw; (Get-Item "$base\ev\Application.evtx").Length | Should -BeGreaterThan 1000
+    }
+    It 'writes no formulas into the lists' { Export-TextList @([pscustomobject]@{ Name = '=1+1'; N = -5 }) "$base\l.csv"; $x = Import-Csv "$base\l.csv" -UseCulture; $x.Name | Should -Be "'=1+1"; $x.N | Should -Be '-5' }
+    It 'uses the reports folder when the desktop is write-protected' { Mock Get-WritableFolder { Join-Path $TestDrive 'other' }; Set-Content "$base\file" 'x'; Split-Path (New-LogFolder 'App' "$base\file") | Should -Be (Join-Path $TestDrive 'other') }
+}
+
 Describe 'Graphical window' {
+    It 'gives the title bar the right colour' { ConvertTo-TitleColour ([pscustomobject]@{ R = [byte]0x18; G = [byte]0x19; B = [byte]0x1B }) | Should -Be 0x1B1918 }
     It 'shows the best hint first' {
         $s = [pscustomobject]@{ Named = $true; Line = 'x.dll is missing'; Certainty = 'high'; Source = 'Event'; Quote = 'q'; Checks = @('c'); Hints = @(); Others = @(); Fix = @('do it') }
         $v = [pscustomobject]@{ Status = 'FAILED'; Final = $true; Why = @('because'); Fix = @('first', 'second') }
         $a = [pscustomobject]@{ Suspect = $s; Verdict = $v; Known = $null; Saved = ''; Ai = $null; PackageLogs = @(); Web = [pscustomobject]@{ Online = $true; Articles = @([pscustomobject]@{ Title = 'T'; Url = 'https://learn.microsoft.com/x'; Tier = 'Microsoft'; Source = 'Learn' }, [pscustomobject]@{ Title = 'Bad'; Url = 'file:///c:/x.exe'; Tier = 'x'; Source = 'y' }) } }
-        $b = @(Get-ResultBlock $a); $b.Title | Should -Be 'Suspected file', 'Why', 'What to do', 'Articles'; $b[2].Lines.Mark | Should -Be '1', '2'
-        $b[3].Lines[0].HasUrl | Should -BeTrue; $b[3].Lines[1].HasUrl | Should -BeFalse -Because 'only https links can be clicked'
-        $s.Named = $false; @(Get-ResultBlock $a).Title | Should -Be 'Why', 'What to do', 'Suspected file', 'Articles'
+        $b = @(Get-ResultBlock $a); $b.Title | Should -Be 'Suspected file', 'Why', 'What to do', 'Logs & solution' -Because 'articles and the AI moved to the tab Logs & solution'; $b[2].Lines.Mark | Should -Be '1', '2'
+        $b[3].Lines[0].Text | Should -Match '^2 articles fit, AI: not asked'
+        (New-Line 'T' -Url 'https://learn.microsoft.com/x').HasUrl | Should -BeTrue; (New-Line 'Bad' -Url 'file:///c:/x.exe').HasUrl | Should -BeFalse -Because 'only https links can be clicked'
+        $s.Named = $false; @(Get-ResultBlock $a).Title | Should -Be 'Why', 'What to do', 'Suspected file', 'Logs & solution'
     }
     It 'uses short words in the list' {
         Get-StatusWord 'SUCCESS' 'App was installed' | Should -Be 'Installed'; Get-StatusWord 'SUCCESS' 'App was installed, restart needed' | Should -Be 'Installed, restart needed'; Get-StatusWord 'SUCCESS' 'App was removed' | Should -Be 'Removed'
@@ -99,7 +173,7 @@ Describe 'Graphical window' {
         if ([Threading.Thread]::CurrentThread.ApartmentState -ne 'STA') { Set-ItResult -Skipped -Because 'a window needs an STA thread'; return }
         $d = Join-Path $TestDrive 'window'; $old = $env:LOCALAPPDATA; $env:LOCALAPPDATA = "$d\profile"; [void](New-FakeLog "$d\logs" (@($Begin) + $Run + '[Win32App] lpExitCode 1603' + $Failed))
         Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, System.Xaml, System.Windows.Forms, System.Drawing
-        $opt = @{ LogPath = "$d\logs"; LookbackDays = 30; PollSeconds = 2; Ai = 'Off'; NoWeb = $true; DatabasePath = "$d\t.db"; ReportPath = "$d\rep"; NoChanges = $true }
+        $opt = @{ LogPath = "$d\logs"; LookbackDays = 30; PollSeconds = 2; Ai = 'Off'; NoWeb = $true; DatabasePath = "$d\t.db"; ReportPath = "$d\rep"; LogFolder = "$d\desk"; NoChanges = $true }
         # The same type as $PSBoundParameters of the real start.
         $real = New-Object 'Collections.Generic.Dictionary[string,object]'; foreach ($k in $opt.Keys) { $real[$k] = $opt[$k] }
         New-ToolWindow (Join-Path $PSScriptRoot '..\Watch-IntuneApp.ps1') $real ''; $u = $script:Ui; $win = $u.Window
@@ -112,8 +186,16 @@ Describe 'Graphical window' {
             $u.Find.Text = 'zzzz'; & $wait { $u.None.Text -like 'No app like*' } | Should -BeTrue
             $u.Find.Text = ''; & $wait { $u.Table.DefaultView.Count -eq 1 -and $u.Table.DefaultView[0]['Name'] -eq 'Contoso Reader 1.0' } | Should -BeTrue
             $u.Apps.SelectedIndex = 0; & $wait { $u.Results[$AppA] } | Should -BeTrue; & $wait { $u.Body.ItemsSource } | Should -BeTrue
-            $u.Status.Text | Should -Be 'Failed'; $u.AppName.Text | Should -Be 'Contoso Reader 1.0'; @($u.Body.ItemsSource).Title | Should -Contain 'What to do'; $u.Report.Visibility | Should -Be 'Visible'
+            $u.Status.Text | Should -Be 'Failed'; $u.AppName.Text | Should -Be 'Contoso Reader 1.0'; @($u.Body.ItemsSource).Title | Should -Contain 'What to do'; $u.Logs.Visibility | Should -Be 'Visible'
+            Mock Open-Outside { $script:Opened = $Target }; $u.Logs.RaiseEvent((New-Object Windows.RoutedEventArgs ([Windows.Controls.Primitives.ButtonBase]::ClickEvent))); $u.Logs.IsEnabled | Should -BeFalse -Because 'a second click must not start it twice'
+            & $wait { $u.Logs.IsEnabled } | Should -BeTrue; $script:Opened | Should -BeLike "$d\desk\Contoso_Reader_1.0_logs_*"; Test-Path "$script:Opened\Report.html" | Should -BeTrue; Test-Path "$script:Opened\Intune logs\AppWorkload.log" | Should -BeTrue; Get-Content -LiteralPath "$script:Opened\Logs and solution.txt" -Raw | Should -Match 'LOGS AND SOLUTION'
             $u.TabStory.IsChecked = $true; @($u.Body.ItemsSource)[0].Lines[0].Text | Should -Match '1603'
+            $u.TabSolution.Content | Should -Be 'Logs & solution'; $u.Tabs.Children.IndexOf($u.TabSolution) | Should -Be ($u.Tabs.Children.IndexOf($u.TabChanges) + 1) -Because 'the tab is right of Changes'
+            $u.TabSolution.IsChecked = $true; & $wait { @($u.Body.ItemsSource).Title -contains 'Logs analysed' } | Should -BeTrue
+            @($u.Body.ItemsSource).Title | Should -Contain 'Solution'; $u.SolutionBar.Visibility | Should -Be 'Visible'; $u.Sent.Visibility | Should -Be 'Visible'; $u.Worked.Visibility | Should -Be 'Visible'
+            Send-Job 'SelfCheck' ''; & $wait { $u.AppName.Text -eq 'Self-check' } | Should -BeTrue; @($u.Body.ItemsSource)[0].Lines.Count | Should -Be 8
+            Send-Job 'Overview' ''; & $wait { $u.AppName.Text -eq 'Device overview' } | Should -BeTrue; $u.PageBar.Visibility | Should -Be 'Visible'; $u.Tabs.Visibility | Should -Be 'Collapsed'
+            Show-App $AppA; & $wait { $u.Detail } | Should -BeTrue
             Show-FeedbackPage; $u.FeedbackBar.Visibility | Should -Be 'Visible'; $u.AppName.Text | Should -Be 'Feedback'; $u.Headline.Text | Should -Match 'jaishree-singh@hcl\.com'; $u.Tabs.Visibility | Should -Be 'Collapsed'
             Mock Send-Feedback { $script:SentKind = $Kind; $true }; Submit-Feedback; Should -Invoke Send-Feedback -Times 0 -Exactly; $u.FeedbackText.Text = 'Nice'; $u.KindPraise.IsChecked = $true; Submit-Feedback; Should -Invoke Send-Feedback -Times 1 -Exactly; $script:SentKind | Should -Be 'Praise'
             Show-App $AppA; $u.FeedbackBar.Visibility | Should -Be 'Collapsed'; $u.Tabs.Visibility | Should -Be 'Visible'
@@ -175,6 +257,30 @@ Describe 'Verdicts' {
     It 'unzip failure before the installer started' { $r = Get-Scenario ($Begin + $Run[0] + '[Win32App] Downloading app content' + '![Win32App] Failed to unzip content, error 0x87D30067' + $Failed); $r.Verdict.Status | Should -Be 'FAILED'; $r.Verdict.Stage | Should -Be 'Download'; $r.Verdict.Code.Hex | Should -Be '0x87D30067' }
     It 'shows the download progress' { $r = Get-Scenario ($Begin + $Run[0] + '[Win32App] Downloading app {A} bytes 52428800/104857600'); $r.Verdict.Status | Should -Be 'IN PROGRESS'; $r.Verdict.Headline | Should -Match '50%' }
     It 'requirements not met' { $r = Get-Scenario ($Begin[0..1] + '[Win32App][ApplicabilityActionHandler] Applicability check for policy with id: {A} resulted in action status: Success and applicability state: MinimumOSVersionNotMet.'); $r.Verdict.Status | Should -Be 'NOT APPLICABLE' }
+    It 'a check that did not work is not "requirements not met"' {
+        $r = Get-Scenario ($Begin[0], '[Win32App][DetectionActionHandler] Detection for policy with id: {A} resulted in action status: Failed and detection state: NotComputed.', '[Win32App][ApplicabilityActionHandler] Applicability check for policy with id: {A} resulted in action status: Failed and applicability state: NotComputed.')
+        $r.Verdict.Status | Should -Be 'FAILED'; $r.Verdict.Stage | Should -Be 'Check'; $r.Verdict.Headline | Should -Be 'Intune could not check the app'; $r.Verdict.Tested | Should -BeFalse; "$($r.Verdict.Why)" | Should -Match 'never started'
+        ($r.State.Timeline.Text -join ' ') | Should -Not -Match 'NOT met|not found'
+    }
+    It 'names the error of a Store app that is not in the Store' {
+        $p = New-FakePolicy -Intent 1; $p.InstallerData = '{"PackageIdentifier":"9CONTOSO0001","SourceName":"msstore"}'; $d = Join-Path $TestDrive 'store'
+        $no = "[Win32App][WinGetApp][WinGetApp{0}Executor] Completed {1} for app with id: {A}.`r`nWinGet operation result:`r`nInstaller Error code =  (0x0)`r`nExtended error code = -2016215017 (0x87d30017)`r`nAction status: Failed`r`n{2} state: NotComputed`r`nError code: -2016215017"
+        [void](New-FakeLog $d @($Begin[0], $no.Replace('{0}', 'Detection').Replace('{1}', 'detection').Replace('{2}', 'Detection'), $no.Replace('{0}', 'Applicability').Replace('{1}', 'applicability check').Replace('{2}', 'Applicability')) @($p))
+        [void](New-FakeLog $d @('ExecutorLog AgentExecutor gets invoked', 'Search result status: Ok (0x0).', 'Found 0 app packages.', "Completed Detection for app with id: 0 and package id: 9CONTOSO0001.`r`nResult: AppPackageNotFound", 'ExecutorLog AgentExecutor gets invoked', 'Found 1 app packages.', "Completed Detection for app with id: 0 and package id: 9CONTOSO0002.`r`nResult: Ok") -File 'AgentExecutor.log' -NoPolicy)
+        $r = Get-Result $d 'contoso' '2026-12-10 10:05:00'; $r.Verdict.Code.Hex | Should -Be '0x87D30017'; $r.Verdict.Headline | Should -Be 'Intune could not check the app: Package not found in the Microsoft Store'
+        ($r.State.Timeline.Text -join ' ') | Should -Match 'could not check if the app is installed \(error 0x87D30017\)'
+        $an = Invoke-Analysis $r.Session $r.State $r.Verdict; $an.Verdict.Why[0] | Should -Match 'worked, but it found 0 packages with the ID 9CONTOSO0001'; "$($an.Verdict.Fix)" | Should -Match 'winget search --id 9CONTOSO0001'; $an.Suspect | Should -BeNullOrEmpty
+        $x = Get-StoreSearch $d '9CONTOSO0002'; $x.Result | Should -Be 'Ok'; $x.Found | Should -Be 1; Get-StoreSearch $d '9CONTOSO' | Should -BeNullOrEmpty
+    }
+    It 'shows a failed check once in the list and tells it once, not at every check' {
+        $d = Join-Path $TestDrive 'checkfail'; $bad = $Begin[0], '[Win32App][DetectionActionHandler] Detection for policy with id: {A} resulted in action status: Failed and detection state: NotComputed.', '[Win32App][ApplicabilityActionHandler] Applicability check for policy with id: {A} resulted in action status: Failed and applicability state: NotComputed.'
+        [void](New-FakeLog $d ($bad + '+3600' + $bad)); $l = New-LiveList (New-Session $d 30) 7; $l.Rows.Count | Should -Be 1; $l.Rows[$AppA].Status | Should -Be 'FAILED'; $l.Rows[$AppA].Time | Should -Be ([datetime]'2026-12-10 10:00:03')
+        $since = [datetime]'2026-12-10 09:00'; @(Get-Notice $l $since).Count | Should -Be 0; @(Get-Notice $l $since).Title | Should -Be 'Failed: Contoso Reader 1.0'
+        [void](New-FakeLog $d $bad -Start '2026-12-10 13:00:00' -NoPolicy); [void](Update-LiveList $l); @(Get-Notice $l $since).Count | Should -Be 0; @(Get-Notice $l $since).Count | Should -Be 0; $l.Rows[$AppA].Time | Should -Be ([datetime]'2026-12-10 10:00:03')
+        [void](New-FakeLog $d @($Begin[0], $Found, $Begin[2]) -Start '2026-12-10 14:00:00' -NoPolicy); [void](Update-LiveList $l); $l.Rows[$AppA].Status | Should -Be 'SUCCESS'; $l.Session.States[$AppA].CheckFailed | Should -BeNullOrEmpty
+        (New-LiveList (New-Session $d 30) 7).Rows.Count | Should -Be 0 -Because 'a check that worked again is no result'
+    }
+    It 'says "before the uninstallation" for an uninstall assignment' { ((Get-Scenario $Begin @((New-FakePolicy -Intent 4))).State.Timeline.Text -join ' ') | Should -Match 'not found before the uninstallation' }
     It 'held back by the 24 hour rule' { $r = Get-Scenario ($Begin + '[Win32App][GRSManager] App with id: {A} is not expired. | Hash = abc | GRSTimeUTC = 12/10/2026 2:27:23 AM' + '[Win32App][ActionProcessor] App with id: {A} to install is in GRS. The app will not be enforced.'); $r.Verdict.Status | Should -Be 'WAITING'; $r.Verdict.Headline | Should -Match '24 hour' }
     It 'installer still running' { $d = Join-Path $TestDrive 'run'; [void](New-FakeLog $d ($Begin + $Run)); (Get-Result $d 'contoso' '2026-12-10 10:20:00').Verdict.Status | Should -Be 'IN PROGRESS' }
     It 'installer hangs' { $d = Join-Path $TestDrive 'hang'; [void](New-FakeLog $d ($Begin + $Run)); $v = (Get-Result $d 'contoso' '2026-12-10 13:00:00').Verdict; $v.Status | Should -Be 'FAILED'; $v.Headline | Should -Match 'did not finish' }
@@ -743,6 +849,39 @@ Describe 'What an installation changes' {
     }
     It 'adds the changes to the normal report' { [void](New-FakeLog $d ($Begin + $Run + '[Win32App] lpExitCode 0' + $Found)); $r = Get-Result $d 'contoso' '2026-12-10 10:05:00'; $s = $r.Session; $an = Invoke-Analysis $s $r.State $r.Verdict; $an.Changes = New-TestRecord @((New-Fact 'File' 'New' 'DLL' 'C:\Program Files\C\a.dll')); $an.ChangeLink = 'a b.html'; $h = Get-Content (New-HtmlReport $an "$d\r.html") -Raw; $h | Should -Match 'What this installation changed'; $h | Should -Match 'href="a%20b\.html"' }
     It 'does not search this device for logs of another device' { Mock Search-ChangeRecord { throw 'must not run' }; [void](New-FakeLog $d ($Begin + $Run + '[Win32App] lpExitCode 0')); $l = New-LiveList (New-Session $d 30) 7; Show-ChangeReport $l $AppA $d $d -NoOpen | Should -BeNullOrEmpty; Should -Invoke Search-ChangeRecord -Times 0 }
+    Context 'What was checked' {
+        BeforeAll { function Get-Note { param([string[]]$Steps, [object[]]$Policies = @((New-FakePolicy))) $f = Join-Path $TestDrive ([guid]::NewGuid()); [void](New-FakeLog $f $Steps $Policies); $s = New-Session $f 30; $s.Live = $true; $l = New-LiveList $s 7; (Find-AppChange $l $AppA $f -NoSearch) } }
+        It 'says why there are no changes: <N>' -ForEach @(
+            @{ N = 'already installed'; S = 1; T = '^Nothing was changed\. The app was already installed, so Intune did not start the installer\. The installation logs go back to 10 Dec 10:00\.$' }
+            @{ N = 'requirements'; S = 2; T = '^Nothing was changed\. The device does not meet the requirements' }
+            @{ N = 'check failed'; S = 3; T = '^Nothing was changed\. Intune could not check the app, so it never started the installer' }
+            @{ N = 'not started yet'; S = 4; T = '^Nothing was changed so far' }
+            @{ N = 'overwritten'; S = 5; T = 'on 9 Dec 2026, but the log lines of that installation are already overwritten' }) {
+            $steps = switch ($S) { 1 { $Begin[0], $Found } 2 { $Begin[0], $Begin[1], '[Win32App][ApplicabilityActionHandler] Applicability check for policy with id: {A} resulted in action status: Success and applicability state: MinimumOSVersionNotMet.' }
+                3 { $Begin[0], '[Win32App][DetectionActionHandler] Detection for policy with id: {A} resulted in action status: Failed and detection state: NotComputed.' } 4 { $Begin }
+                5 { $Begin + '[Win32App][GRSManager] App with id: {A} is not expired. | Hash = abc | GRSTimeUTC = 12/9/2026 2:27:23 AM' } }
+            $r = Get-Note $steps; $r.Record | Should -BeNullOrEmpty; $r.CanSearch | Should -BeFalse; $r.Note | Should -Match $T
+        }
+        It 'lists logs, event logs, registry, files and DLLs with numbers' {
+            [void](New-FakeLog $d ($Begin + $Run + '[Win32App] lpExitCode 0' + $Found)); $r = Get-Result $d 'contoso' '2026-12-10 10:05:00'; $an = Invoke-Analysis $r.Session $r.State $r.Verdict
+            (Get-CheckedList $an $null | Where-Object { $_.Area -eq 'Logs' }).Detail | Should -Match 'AppWorkload\.log \(\d+\)'; (Get-CheckedList $an $null).Text | Should -Contain 'Not checked, because the logs were copied from another device'
+            $an.Live = $true; $an.EventsNotReadable = @('AppLocker'); $an.Events = @((New-Object psobject -Property @{ Time = [datetime]'2026-12-10 10:00:30'; Log = 'Application'; Id = 1; Level = 'Error'; Provider = 'x'; Message = 'a'; Related = $true; Block = $false }), (New-Object psobject -Property @{ Time = [datetime]'2026-12-10 10:00:31'; Log = 'Application'; Id = 2; Level = 'Error'; Provider = 'x'; Message = 'b'; Related = $false; Block = $false }))
+            $late = New-Fact 'File' 'Changed' 'Other' 'C:\Foreign\x.dat'; $late.Noise = $true
+            $l = Get-CheckedList $an (New-TestRecord @((New-Fact 'File' 'New' 'DLL' 'C:\Program Files\C\a.dll'), (New-Fact 'File' 'New' 'Program' 'C:\Program Files\C\a.exe'), (New-Fact 'Registry' 'New' 'Program settings' 'HKLM\SOFTWARE\C'), $late)); $t = ($l | ForEach-Object { "$($_.Area): $($_.Text) | $($_.Detail)" }) -join "`n"
+            $t | Should -Match 'Event Viewer: \d+ event logs, 2 events, 1 of them about this app \| .*Events in: Application \(2\)\. Nothing in: .*Device Management \(Admin\)'; $t | Should -Match 'Event Viewer: Not readable: AppLocker'; $t | Should -Not -Match 'Nothing in:[^\n]*AppLocker'
+            $t | Should -Match 'Files and DLLs: 2 files changed, 1 DLL and 1 program or driver file among them \| All local drives, noted live'; $t | Should -Match 'Registry changes: 1 key \| HKLM\\SOFTWARE, Services'; $t | Should -Match 'Windows settings: 0 changes'; $t | Should -Match 'Not counted: 1 change of Windows or of other programs \| C:\\Foreign'
+            $b = Get-CheckedBlock $l; $b.Title | Should -Be 'What was checked'; $b.Lines.Count | Should -Be @($l).Count
+            $h = Get-Content (New-HtmlReport $an "$d\r.html") -Raw; $h | Should -Match '<h2>What was checked</h2>'; $h | Should -Match 'Not readable: AppLocker'
+        }
+        It 'does not say that files were compared when the tool was not recording' {
+            $x = New-TestRecord @((New-Fact 'File' 'New' 'DLL' 'C:\Program Files\C\a.dll')); $x.Live = $false; $x.Before = $false; $x.Complete = $false; $x.Admin = $false; $t = (Get-CheckedList $null $x | ForEach-Object { "$($_.Area): $($_.Text) | $($_.Detail)" }) -join "`n"
+            $t | Should -Match 'searched afterwards'; $t | Should -Match 'files can be missing'; $t | Should -Match 'Windows settings: Not compared'; $t | Should -Match 'your own user\. Keys written in that time'
+        }
+        It 'shows the time, and says when nothing was changed' {
+            $b = @(Get-ChangeBlock (New-TestRecord @() @([pscustomobject]@{}))); $b[0].Lines[0].Text | Should -Be '10 Dec 10:00:00 to 10:01:00'; $b[0].Lines[1].Text | Should -Match '^No file, registry key'; @($b.Lines | Where-Object { $_.Sub -eq 'Installed program' }).Count | Should -Be 0
+            $x = New-TestRecord @((New-Fact 'File' 'New' 'DLL' 'C:\Program Files\C\a.dll'), (New-Fact 'System' 'New' 'Service' 'ContosoSvc')); $x | Add-Member Repair $true; $b = @(Get-ChangeBlock $x); $b[0].Title | Should -Be 'This repair'; $b[0].Lines.Text | Should -Contain '1 Windows setting'; $b[0].Lines[1].Text | Should -Match '^1 new file'
+        }
+    }
     It 'does not record an installation that ran before the tool was started' {
         [void](New-FakeLog $d ($Begin + '[Win32App] ===Step=== Execute retry 0' + '[Win32App] lpExitCode 0' + $Found)); $l = New-LiveList (New-Session $d 30) 7
         $script:Recorder = [pscustomobject]@{ Folder = $d; Started = (Get-Date); Job = $null; Done = @{}; Checked = (Get-Date); Own = @(); States = @(); Scans = @([pscustomobject]@{ Done = $false; Finished = (Get-Date) }) }
@@ -890,41 +1029,41 @@ Describe 'Suspected file' {
 # SIG # Begin signature block
 # MIIHIwYJKoZIhvcNAQcCoIIHFDCCBxACAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCB1nOsFxokolh1R
-# VULwrHm1g+4vHCLiWmFRw66J9AGA76CCBBEwggQNMIICdaADAgECAgkA8Mdw4GBD
-# rBQwDQYJKoZIhvcNAQELBQAwKTEnMCUGA1UEAxMeSW50dW5lIEFwcCBXYXRjaCAo
-# c2VsZi1zaWduZWQpMB4XDTI2MTIxMTE0NDI1NVoXDTMxMTIxMjE0NDI1NVowKTEn
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCDwF4lD1avCmv3s
+# 6dpbL61hFfkia+ipXTFCLx4XWF85aKCCBBEwggQNMIICdaADAgECAgkA86de/ZMB
+# UgowDQYJKoZIhvcNAQELBQAwKTEnMCUGA1UEAxMeSW50dW5lIEFwcCBXYXRjaCAo
+# c2VsZi1zaWduZWQpMB4XDTI2MTIxMTE3MDcyMFoXDTMxMTIxMjE3MDcyMFowKTEn
 # MCUGA1UEAxMeSW50dW5lIEFwcCBXYXRjaCAoc2VsZi1zaWduZWQpMIIBojANBgkq
-# hkiG9w0BAQEFAAOCAY8AMIIBigKCAYEAx7vRFW3SVmpb6MMMnEbR5qwnjDOu0nRo
-# F5Z6xmpUE8586OPhSVUorzpZMGhIj22RW79oqfrIhXjmKCQ5XkKc9U5SUE3SSjcC
-# 8ZmBuLBeSK4N5ZOqaVrqwJbq5X8McbpMXx7fs44se0wiQGDYQ1yCLOY+E/O/gNdV
-# QFmLs91iQRBrxLnlxjfSRYEfqNHDyy4FtYIi8kW8uclIjI0vn9idJ4KhlSzYSCt8
-# LHfwRVOfkYV0cHIrqxnixgBIHHhFrkIZkJomoLXgS1PrIvKlFh9YZWMuYgE2gYAG
-# xv60PhL88+1bJj8SGLh9ONsZtgLncuX+bI5aUyAVFNxlhU2EtoOqj65n/qE5yXYk
-# x9XH/Es2tvxsnOJ/fZGCXj+54XX153CWWPbjt/3THaKiAYpEleT8TsI7RI8rX0Ll
-# ymW+8F0N79Rw6bHu+Skp+YaCQBH1ZdmO38HAm5ZauERYpgh3gZSSNE/EN7/Tgno0
-# KN0izH6tQt8VIv6l593AhuaQL+4PRfaRAgMBAAGjODA2MAwGA1UdEwEB/wQCMAAw
+# hkiG9w0BAQEFAAOCAY8AMIIBigKCAYEAnfWsf8iN6F9J0zF5qq2vJHa5J8dAGG9A
+# e9+0MkGDaB0RkI5AmHi/i7Dpto8DPMiRneZVGpL0roCejHfc7zzKgxO9dNiY/o2g
+# I8NDlvP7UnacRgAHO1GwRKmCf3uRe+0k8m7Rkbzau8QxHPYMbiOuYmp0CqWAKGLO
+# Mnxy/TGt1cLbVjA5Z+8iF7GsH8O7gtaXvfEuaOnacVfRvJyi0SWR2WZyf7sWlk+V
+# Zop6rGEHhlllVS5aey/Q3muBUOvEy0l2lfBlS29EyMaQnONNaRuWtM5P10AewNud
+# XU7UrUH+Vz5875RnHy44uGExZkjIpiCoyDfNTY797ORLm/Le7jsjRR7iSOBXsY9d
+# xpgN3wc+ug71H+ckeeR49JKUuI7LXvmTFUrHpWJEkHwtSlIbN9jvgMjK6ekG2VIW
+# /tjZ5l5DTSmxLgLJtlqnDUtUtq7pBZ3paQCADHqnslRq5K0mm4mQJs9cr0+D402C
+# L3PiQ2yb8Jbh118loTpme1GHfeKljFF1AgMBAAGjODA2MAwGA1UdEwEB/wQCMAAw
 # DgYDVR0PAQH/BAQDAgeAMBYGA1UdJQEB/wQMMAoGCCsGAQUFBwMDMA0GCSqGSIb3
-# DQEBCwUAA4IBgQBVMf0rjXmuHPZAs8FASCPOBBg5sit3PvwJxlXBwORVZ2LyRAPT
-# ao97YJX7lW3LGtlPB9GXMdvvXWZYW+1LxfbW9gWcNkVNOTBzs7vVmCE1B4s1WnpP
-# 15i4rPG6E0bpMZFGm3P1zkkTZKOZrREc4HESKqM+kEF75Ug1Nkh6QPNfIf6lr+DY
-# QQmHt+jXJaP7PPLqRrus/TDqh7h8i33JH2EFD40+tcWHiaLFKKURaBp89+r5rNFO
-# Bs+AxAGIA+SCDNNORL8jA2w3KsWfwdiV8EFGKYsyxwk3PNHoAv90WmAlMucX1op7
-# X2kGgA8uLgs92iJturiceL/MVnjiEUM96+E/IIn4h3AfwqyeWiq0EoqSQGL86YV+
-# 41UVDPaWxxLeIGVPmbfmqnpDZCSFNpTgHGJ1Sbs01i3opFPtn08jZ52jMfeAn2ks
-# LtscJ1zxkrfJ/oNBILvVvqUeVwqDFhsSKGMVf9o/SsVX+95ZA5aiB/t07xxqWMsP
-# cN2+rWuhQ8ZnLgExggJoMIICZAIBATA2MCkxJzAlBgNVBAMTHkludHVuZSBBcHAg
-# V2F0Y2ggKHNlbGYtc2lnbmVkKQIJAPDHcOBgQ6wUMA0GCWCGSAFlAwQCAQUAoIGE
+# DQEBCwUAA4IBgQCNxtmgOxzaxwNn94VYI65H4+F86Xvu/ql0qqzkx28dkRpAIhb/
+# IepqJHVfUoXhBUOe2+0uLw6c85/rZPyqUMEZUNRyHoYKsBcAs85clu9+4RjW0awt
+# g63rtJ4A/bsyA/xYgshHjGxFTaxBXGcDUCbVtcADCb8EpWq8IeXo1MHWu+deRjS6
+# GoVdr54duNmZhaMXm6+U17n8522uJZRkmiwYomptDwhWM4H0jTzuoVAODjG3C4Z0
+# 30yawIVmXz62LcGCiZgzNrWs20Jds80DstBz26MVKTXvvP0NTo88nVF9buI0gTQV
+# J4BWKMJqBB1EJJCjAEE8E+kwBHGTpqOlZlG2b/1ctXM3GmMypSLIGeAK1s2o+Aps
+# XF7k2sx93iVCf7CJB8+JsGsQlpahflalUhPGeSQjmpRP/Pq7izon/3qO02z81oLb
+# 5JaEEvm4ySaOGgJ/YNKLGwIVVJbffUry/0fcJ80WOXM4bIeeu0+RuqJVCI3i13OJ
+# 3l3RQ+SL32aLSsYxggJoMIICZAIBATA2MCkxJzAlBgNVBAMTHkludHVuZSBBcHAg
+# V2F0Y2ggKHNlbGYtc2lnbmVkKQIJAPOnXv2TAVIKMA0GCWCGSAFlAwQCAQUAoIGE
 # MBgGCisGAQQBgjcCAQwxCjAIoAKAAKECgAAwGQYJKoZIhvcNAQkDMQwGCisGAQQB
 # gjcCAQQwHAYKKwYBBAGCNwIBCzEOMAwGCisGAQQBgjcCARUwLwYJKoZIhvcNAQkE
-# MSIEILtcMkHkWxMoQj7xqfGYnriDzfVgL5aMhkNpCeGzBA2mMA0GCSqGSIb3DQEB
-# AQUABIIBgJfs33CstVSbgxMn8vBYgNr0WSkt9puJu0l4BeWjHpsr0Yu6hR2clHcF
-# +IDmvC7wb5uh8FTEWLVALAfw+mUjs5E9riwH3GisEf0VB8i9eCZ9sXIoEvmuqmUu
-# xWokQAJVZyZD9L+tTx0jadZKMToVjNp5R87pQxu8afbRcHKC9QxNsmtPRQchSikX
-# 266y9xIsGI0ybrB5jln+/nsWUQDynv8jknBoml+mOVHWecSAq5G+epqy9l9dMire
-# fW7N4vIDMiWe2nJqQ1al42QrGObcTvQCU2mo59Ccn6JT/WrXR2IzLJdYrcwa4H0F
-# Fme02v3BaNV2EXkwGcpaeLVSPYNQd5kzrtjklolqwo6/fuzq19KG/ciNRvSWgUYp
-# Oov0tPt76ZHkd8ZSDnepX99lc6odMM69aspzoqVpPX4AR+XnO6bldyPERwrXJUPf
-# Gi2gI9caGbtq1dn9d0/TwBCS/fuOzxOElcyLcpfSahkQ4o+t+sWxHQ1lb2twDBqn
-# f7Tid2H0rw==
+# MSIEIGErVFjJVAzkNsspfi97p3HJtQogPwy27sG+n4xjcSTaMA0GCSqGSIb3DQEB
+# AQUABIIBgGLZlwJtnG8LxnZnd4cFebSGSIr1EFYcaf6ITzRbBJR6QkA0izhT0dYe
+# d8ZeLfbPlERKdIqCqMQao9WrmKpLGIKJCigtkZNof0mfiXMCw6R6JadtyUzgCBN9
+# Fqp34WBDcPsN3x5CUB0owV/mdZXC7zyYaRkPfyIQNSi5Q0KRTCboqSD0BJ7KhINb
+# BvAhR+uyh7ebxGuJSmaflnIdPl4+eSDSqosTrm6d1RUrR26l3AnvrxkowAzlzuRI
+# reFrCTBZv+FjKDHkW2tsYHjz5BOXfgMAzF9wNvIQM7WrU69OQKY6bLKcbePTv3Yv
+# zov1V+4Mb2gtZ1H31NK4fjsP6cKfYZWbMcQM0eg3UOV+AZcpGaBm2e3Q6dhOFAef
+# P9CbuGmuqBr1q5Fii9Q95GIQCt5CMkaoiW6rF9SY8RHNc5/8xAitHFR+QhY4pC+a
+# OhRGS3dloD4PzfZ7KzbqgJ45V1bNPG9YIJ9bmuD0zvXFTG178UvC2Mo4PEhKL157
+# LyiYFFxVyQ==
 # SIG # End signature block

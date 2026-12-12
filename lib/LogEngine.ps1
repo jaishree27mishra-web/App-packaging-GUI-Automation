@@ -212,9 +212,9 @@ function Split-LogEntry {
         if (-not $tagged -and ($msg -notmatch 'ProcessMonitor|AgentExecutor|StatusService|\bDO |Delivery|File to the Job|JobTransferred|JobError|jobs? to complete|\bjob [0-9a-fA-F-]{36}' -or $msg -match 'remediationScript| -proxy |Proxy Poller')) { continue }
         # The time is converted later, only for the apps that are really looked at. This makes the start much faster.
         $e = [pscustomobject]@{ Seq = ($Session.Seq++); Time = $null; Day = $m.Groups['d'].Value; Clock = $m.Groups['t'].Value; Type = [int]("0" + $m.Groups['y'].Value); Source = $source; Message = $msg }
-        $busy = $script:ActivityRx.IsMatch($msg)
+        $busy = $script:ActivityRx.IsMatch($msg) -or $msg.IndexOf('state: NotComputed', [StringComparison]::Ordinal) -ge 0
         foreach ($id in $Reader.Context) {
-            if (-not $Target.ContainsKey($id)) { $Target[$id] = New-Object System.Collections.Generic.List[object] }
+            if (-not $Target.ContainsKey($id)) { $Target[$id] = [System.Collections.Generic.List[object]]::new() }
             $Target[$id].Add($e)
             if ($busy) { $Session.Active[$id] = $true }
         }
@@ -247,9 +247,9 @@ function New-AppState {
     param($Policy)
     [pscustomobject]@{
         Policy = $Policy; Id = "$($Policy.Id)"; Name = "$($Policy.Name)"; Intent = [int]$Policy.Intent
-        Timeline = New-Object System.Collections.Generic.List[object]; Attempts = New-Object System.Collections.Generic.List[object]; Open = $null
-        Evidence = New-Object System.Collections.Generic.List[object]; DetectionNotes = New-Object System.Collections.Generic.List[string]
-        CycleStart = $null; Detection = $null; DetectionTime = $null; DetectionError = $null; Applicability = $null
+        Timeline = [System.Collections.Generic.List[object]]::new(); Attempts = [System.Collections.Generic.List[object]]::new(); Open = $null
+        Evidence = [System.Collections.Generic.List[object]]::new(); DetectionNotes = New-Object System.Collections.Generic.List[string]
+        CycleStart = $null; Detection = $null; DetectionTime = $null; DetectionError = $null; Applicability = $null; CheckError = $null; CheckTime = $null; CheckFailed = $null; ActiveBefore = $null
         InGrs = $false; GrsTime = $null; ScheduleStart = $null; BlockedBy = $null; NoAction = $false; Desired = $null; CycleDone = $false
         Download = $null; LastDownload = $null; Active = $null; Report = $null; LastEntry = $null; LastCheckin = $null
     }
@@ -281,8 +281,8 @@ function Get-ReturnCodeType {
 
 function Start-Attempt {
     param($State, $Time, [bool]$WinGet = $false)
-    $a = [pscustomobject]@{ Start = $Time; End = $null; Runs = New-Object System.Collections.Generic.List[object]; TimeoutMinutes = $null; Status = $null
-        DetectionAfter = $null; NotDetectedAfterSuccess = $false; GaveUp = $false; WinGet = $WinGet; WinGetResult = $null; ErrorCode = $null; RebootNeeded = $false; ReportState = 0; ReportCode = $null }
+    $a = [pscustomobject]@{ Start = $Time; End = $null; Runs = [System.Collections.Generic.List[object]]::new(); TimeoutMinutes = $null; Status = $null
+        DetectionAfter = $null; NotDetectedAfterSuccess = $false; GaveUp = $false; WinGet = $WinGet; WinGetResult = $null; ErrorCode = $null; RebootNeeded = $false; ReportState = 0; ReportCode = $null; Action = ''; NoContent = $false; ProcessId = ''; RunAs = 1 }
     $ex = ConvertFrom-JsonList "$($State.Policy.InstallEx)" | Select-Object -First 1
     if ($ex -and [int]$ex.MaxRunTimeInMinutes -gt 0) { $a.TimeoutMinutes = [int]$ex.MaxRunTimeInMinutes }
     $State.Attempts.Add($a); $State.Open = $a
@@ -302,7 +302,7 @@ function Update-AppState {
 
     switch -Regex ($m) {
         '\[V3Processor\] Processing subgraph with app ids' {
-            $State.CycleStart = $t; $State.Open = $null; $State.Download = $null; $State.Applicability = $null; $State.NoAction = $false; $State.BlockedBy = $null; $State.ScheduleStart = $null; $State.Desired = $null; $State.CycleDone = $false
+            $State.CycleStart = $t; $State.Open = $null; $State.Download = $null; $State.Applicability = $null; $State.NoAction = $false; $State.BlockedBy = $null; $State.ScheduleStart = $null; $State.Desired = $null; $State.CycleDone = $false; $State.CheckError = $null; $State.CheckTime = $null
             $State.DetectionNotes.Clear()
             Add-Story $State $t 'Check-in' 'Intune started to evaluate the app'
             return
@@ -313,19 +313,14 @@ function Update-AppState {
             Set-DetectionStory $State $t; return
         }
         'WinGetAppDetectionExecutor\] Completed detection' {
-            if ($m -match 'Detection state: (\w+)') { $State.Detection = $Matches[1]; $State.DetectionTime = $t; Set-DetectionStory $State $t }
+            if ($m -match 'Detection state: (\w+)') { $State.Detection = $Matches[1]; $State.DetectionTime = $t; Set-CheckError $State $m; Set-DetectionStory $State $t }
             return
         }
         'Applicability check for policy with id: .* applicability state: (\w+)' {
-            $State.Applicability = $Matches[1]
-            if ($Matches[1] -eq 'Applicable') { Add-Story $State $t 'Requirements' 'Requirements are met' 'Good' } else { Add-Story $State $t 'Requirements' "Requirements are NOT met: $($Matches[1])" 'Bad' }
-            return
+            $State.Applicability = $Matches[1]; Set-RequirementStory $State $t; return
         }
         'WinGetAppApplicabilityExecutor\] Completed applicability' {
-            if ($m -match 'Applicability state: (\w+)') {
-                $State.Applicability = $Matches[1]
-                if ($Matches[1] -eq 'Applicable') { Add-Story $State $t 'Requirements' 'Requirements are met' 'Good' } else { Add-Story $State $t 'Requirements' "Requirements are NOT met: $($Matches[1])" 'Bad' }
-            }
+            if ($m -match 'Applicability state: (\w+)') { $State.Applicability = $Matches[1]; Set-CheckError $State $m; Set-RequirementStory $State $t }
             return
         }
         # A status line of another app can name this app too (dependency or supersedence). Only the own status counts.
@@ -434,13 +429,37 @@ function Update-AppState {
     }
 }
 
+function Set-CheckError {
+    # Store apps: the code why the check itself did not work. "NotComputed" means that there is no answer, not "no".
+    param($State, [string]$Text)
+    if ($Text -match '(?m)^\s*Error code:\s*(-?\d+)' -and [int64]$Matches[1] -ne 0) { $State.CheckError = $Matches[1] }
+}
+
+function Set-CheckFailed {
+    # The first failed check is news and puts the app into the list. Intune repeats the check every hour, that is no news.
+    param($State, $Time)
+    $State.CheckTime = $Time; if (-not $State.CheckFailed -and $State.Intent -ne 0) { $State.CheckFailed = $Time; $State.ActiveBefore = $State.Active; $State.Active = $Time }
+}
+
+function Set-RequirementStory {
+    param($State, $Time)
+    if ($State.Applicability -ne 'NotComputed' -and $State.Detection -ne 'NotComputed') {
+        # Works again, so it was nothing.
+        if ($State.CheckFailed) { if ($State.Active -eq $State.CheckFailed) { $State.Active = $State.ActiveBefore }; $State.CheckFailed = $null }
+    }
+    if ($State.Applicability -eq 'Applicable') { Add-Story $State $Time 'Requirements' 'Requirements are met' 'Good' }
+    elseif ($State.Applicability -eq 'NotComputed') { Set-CheckFailed $State $Time; Add-Story $State $Time 'Requirements' "Intune could not check the requirements$(if ($State.CheckError) { " (error $((Get-ErrorInfo $State.CheckError).Hex))" })" 'Bad' }
+    else { Add-Story $State $Time 'Requirements' "Requirements are NOT met: $($State.Applicability)" 'Bad' }
+}
+
 function Set-DetectionStory {
     param($State, $Time)
+    if ($State.Detection -eq 'NotComputed') { Set-CheckFailed $State $Time; Add-Story $State $Time 'Detection' "Intune could not check if the app is installed$(if ($State.CheckError) { " (error $((Get-ErrorInfo $State.CheckError).Hex))" })" 'Bad'; return }
     $found = $State.Detection -eq 'Detected'
     $after = $State.Open -and $State.Open.Runs.Count -and ($null -ne $State.Open.Runs[$State.Open.Runs.Count - 1].ExitCode -or $State.Open.End)
     if ($after) { $State.Open.DetectionAfter = $State.Detection }
     $good = if ($State.Intent -eq 4) { -not $found } else { $found }
-    $when = if ($after) { 'after the installation' } else { 'before the installation' }
+    $step = if ($State.Intent -eq 4) { 'uninstallation' } elseif ($State.Open -and $State.Open.Action -eq 'Repair') { 'repair' } else { 'installation' }; $when = if ($after) { "after the $step" } else { "before the $step" }
     $txt = if ($found) { "App found $when" } else { "App not found $when" }
     $lvl = if ($good) { 'Good' } elseif ($after) { 'Bad' } else { 'Info' }
     Add-Story $State $Time 'Detection' $txt $lvl
@@ -463,7 +482,7 @@ function Get-Verdict {
     # One clear answer from all facts. $Now is the last log time for copied logs, the clock for a live device.
     param($State, [datetime]$Now)
     $v = [pscustomobject]@{ Status = 'WAITING'; Headline = ''; Why = New-Object System.Collections.Generic.List[string]; Fix = New-Object System.Collections.Generic.List[string]; Code = $null; Stage = ''; Final = $false; Tested = $false; From = $null; To = $null }
-    $gone = $State.Intent -eq 4
+    $gone = $State.Intent -eq 4; $who = Get-AppSource $State.Policy
     $want = if ($gone) { 'NotDetected' } else { 'Detected' }
     $ok = $State.Detection -eq $want
     $a = if ($State.Attempts.Count) { $State.Attempts[$State.Attempts.Count - 1] } else { $null }
@@ -505,15 +524,19 @@ function Get-Verdict {
             $v.Why.Add("The attempt at $($a.Start.ToString('yyyy-MM-dd HH:mm')) ended with $(if ($null -ne $exit) { "exit code $exit ($((Get-ErrorInfo $exit).Title))" } else { 'an error' }). A later check satisfies the detection rule, so something else installed or removed the app.")
             $v.Fix.Add('The package itself is not proven to work. Reset the VM and test it again.')
         }
-        elseif (-not $run -and -not $a.End) { $v.Status = 'IN PROGRESS'; $v.Stage = 'Download'; $v.Headline = Get-DownloadText $State.Download; & $slow }
+        elseif (-not $run -and -not $a.End) { $v.Status = 'IN PROGRESS'; $v.Stage = 'Download'; $v.Headline = if ($who -eq 'Intune') { Get-DownloadText $State.Download } else { "$who is preparing the installation" }; & $slow }
         elseif ($confirmed -or ($ok -and $State.DetectionTime -ge $a.Start -and $end)) {
             $v.Status = 'SUCCESS'; $v.Final = $true; $v.Stage = 'Detection'
-            $v.Headline = if ($gone) { 'App was removed' } else { 'App was installed' }
+            $v.Headline = if ($gone) { 'App was removed' } elseif ($a.Action -eq 'Repair') { 'App was repaired' } else { 'App was installed' }
             if ($null -ne $exit) {
                 if ($good) { $v.Why.Add("The installer returned $exit, which is set as $($run.Mapping) in the app.") }
                 else { $v.Why.Add("Warning: the installer returned $exit ($((Get-ErrorInfo $exit).Title)), which is not set as success in the app, but the detection rule is satisfied."); $v.Fix.Add("Check exit code $exit. If it is a normal result, add it to the return codes of the app.") }
             }
-            $v.Why.Add($(if ($gone) { 'The detection rule no longer finds the app.' } else { 'The detection rule found the app after the installation.' }))
+            $v.Why.Add($(if ($gone) { 'The detection rule no longer finds the app.' } else { "The detection rule found the app after the $(if ($a.Action -eq 'Repair') { 'repair' } else { 'installation' })." }))
+            if ($a.Action -eq 'Repair') {
+                $v.Why.Add("This was a repair, not a new installation. $who ran the repair command$(if ($State.Policy.RepairCommandLine) { ": $($State.Policy.RepairCommandLine)" }).$(if ($a.NoContent) { ' Nothing was downloaded.' })")
+                $v.Fix.Add('Testing a new package? Then this is not a real test. Uninstall the app first and install it again.')
+            }
             if ($a.RebootNeeded) { $v.Headline += ', restart needed'; $v.Fix.Add('Restart the device to finish the installation.') }
         }
         elseif ($null -eq $exit -and -not $a.End -and -not $a.WinGetResult) {
@@ -521,19 +544,19 @@ function Get-Verdict {
                 & $fail $null 'Installer' "The installer did not finish within $($a.TimeoutMinutes) minutes"
                 $v.Why.Add("It started at $($a.Start.ToString('HH:mm:ss')) and no exit code was logged. Usually the installer waits for input that nobody can see, because it runs as SYSTEM.")
                 $v.Fix.Add('Check Task Manager for the setup process and its windows (Session 0).'); $v.Fix.Add('Check that the silent switches are correct.'); $v.Fix.Add('Raise the maximum install time if the installation is really that slow.')
-            } else { $v.Status = 'IN PROGRESS'; $v.Stage = 'Installer'; $v.Headline = "Installer runs for $mins min"; if ($a.TimeoutMinutes) { $v.Why.Add("Intune waits up to $($a.TimeoutMinutes) minutes.") } }
+            } else { $v.Status = 'IN PROGRESS'; $v.Stage = 'Installer'; $v.Headline = "Installer runs for $mins min"; if ($a.TimeoutMinutes) { $v.Why.Add("$who waits up to $($a.TimeoutMinutes) minutes.") } }
         }
         elseif ($a.NotDetectedAfterSuccess -or ($good -and $a.DetectionAfter -and $a.DetectionAfter -ne $want) -or ($good -and $a.ReportState -eq 5000)) {
-            if ($gone) { & $fail $null 'Detection' 'Uninstall returned success, but the app is still detected'; $v.Why.Add('The detection rule still finds the app after the uninstall command finished.'); $v.Fix.Add('Check if the uninstall command removes exactly what the detection rule looks for.') }
-            else { & $fail '0x87D1041C' 'Detection' 'Installed, but the detection rule did not find the app'; if ($null -ne $exit) { $v.Why.Insert(0, "The installer returned $exit ($($run.Mapping)).") } }
+            if ($gone) { & $fail $(if ($who -eq 'Intune') { $null } else { '0x87D00325' }) 'Detection' 'Uninstall returned success, but the app is still detected'; $v.Why.Add('The detection rule still finds the app after the uninstall command finished.'); $v.Fix.Add('Check if the uninstall command removes exactly what the detection rule looks for.') }
+            else { & $fail $(if ($who -eq 'Intune') { '0x87D1041C' } else { '0x87D00324' }) 'Detection' 'Installed, but the detection rule did not find the app'; if ($null -ne $exit) { $v.Why.Insert(0, "The installer returned $exit ($($run.Mapping)).") } }
         }
         elseif ($good) { $v.Status = 'IN PROGRESS'; $v.Stage = 'Detection'; $v.Headline = 'Installer finished, waiting for the detection result'; $v.Why.Add("Exit code: $exit") }
-        elseif ($run -and $run.Mapping -eq 'Retry' -and -not $a.GaveUp -and -not $a.End) { $v.Status = 'IN PROGRESS'; $v.Stage = 'Installer'; $v.Headline = "Exit code $exit, Intune will try again in a few minutes"; $v.Code = Get-ErrorInfo $exit; $v.Why.Add($v.Code.Why) }
+        elseif ($run -and $run.Mapping -eq 'Retry' -and -not $a.GaveUp -and -not $a.End) { $v.Status = 'IN PROGRESS'; $v.Stage = 'Installer'; $v.Headline = "Exit code $exit, $who will try again in a few minutes"; $v.Code = Get-ErrorInfo $exit; $v.Why.Add($v.Code.Why) }
         else {
             $c = $exit; if ($null -eq $c) { $c = $a.ErrorCode }; if ($null -eq $c) { $c = $a.ReportCode }; if ($null -eq $c) { $c = $repCode }
             & $fail $c 'Installer' $null
-            if ($run -and $run.Mapping -eq 'NotMapped') { $v.Why.Add("Exit code $exit is not in the return code list of the app, so Intune treats it as failed.") }
-            if ($a.Runs.Count -gt 1) { $v.Why.Add("Intune started the installer $($a.Runs.Count) times.") }
+            if ($run -and $run.Mapping -eq 'NotMapped') { $v.Why.Add("Exit code $exit is not in the return code list of the app, so $who treats it as failed.") }
+            if ($a.Runs.Count -gt 1) { $v.Why.Add("$who started the installer $($a.Runs.Count) times.") }
         }
         # Tested: this result comes from a real attempt. Only these results are saved in the database.
         $v.Tested = $v.Status -eq 'FAILED' -or ($v.Status -eq 'SUCCESS' -and $confirmed -and $good)
@@ -562,13 +585,30 @@ function Get-Verdict {
             $v.Headline = if ($gone) { 'App was removed' } else { 'App is installed' }
             $v.Why.Add("Intune downloaded the content at $($State.LastDownload.ToString('yyyy-MM-dd HH:mm')). The log lines of the $(if ($gone) { 'uninstall' } else { 'installation' }) are already overwritten, but the later check gives the wanted result.")
         }
-        elseif ($gone) { $v.Headline = 'Nothing to remove, the app is not on the device'; $v.Why.Add('The detection rule does not find the app, so Intune did not start the uninstall.') }
+        elseif ($gone) { $v.Headline = 'Nothing to remove, the app is not on the device'; $v.Why.Add("The detection rule does not find the app, so $who did not start the uninstall.") }
         else {
             $v.Headline = 'App is installed, the installer did not need to run'
-            $v.Why.Add('The detection rule already finds the app, so Intune did not start the installer in the period covered by the logs.')
+            $v.Why.Add("The detection rule already finds the app, so $who did not start the installer in the period covered by the logs.")
             $v.Fix.Add('Testing a new package? Then this is not a real test. Uninstall the app first and check that the detection rule does not match an older version.')
         }
         if ($repState) { $v.Why.Add("Last state reported to Intune: $($script:EnforcementStates[$repState]).") }
+        return $v
+    }
+    # The check itself failed, so nobody knows if the app is installed or fits the device.
+    $bad = if ($State.CheckError) { $State.CheckError } elseif ($rep -and $rep.DetectionErrorOccurred -and $rep.DetectionErrorCode) { $rep.DetectionErrorCode } elseif ($rep -and $rep.ApplicabilityErrorOccurred -and $rep.ApplicabilityErrorCode) { $rep.ApplicabilityErrorCode }
+    if ($State.Detection -eq 'NotComputed' -or $State.Applicability -eq 'NotComputed') {
+        & $fail $bad 'Check' $null
+        $v.Headline = "Intune could not check the app$(if ($v.Code) { ": $($v.Code.Title)" })"; $v.From = $State.CycleStart; $v.To = $State.CheckTime
+        $what = @($(if ($State.Detection -eq 'NotComputed') { 'if the app is installed' }), $(if ($State.Applicability -eq 'NotComputed') { 'if the device meets the requirements' })) | Where-Object { $_ }
+        $v.Why.Add("Intune could not find out $($what -join ' and '). So the installer was never started. This is not an installer error.")
+        if (-not $bad) {
+            # No code: the log line itself is the best evidence.
+            $line = $State.Evidence | Where-Object { [int]$_.Type -eq 3 -or $_.Message -match '(?i)\b(error|exception|failed)\b' } | Where-Object { -not $State.CycleStart -or -not $_.Time -or $_.Time -ge $State.CycleStart } | Select-Object -Last 1
+            if ($line) { $v.Why.Add("The Intune log says: $((($line.Message -split "`n")[0]).Trim())") } else { $v.Why.Add('The Intune log names no error for this check.') }
+            if (@(ConvertFrom-JsonList "$($State.Policy.DetectionRule)" | Where-Object { [int]$_.DetectionType -eq 3 }).Count -and $State.Detection -eq 'NotComputed') { $v.Fix.Add('The detection script could not give an answer. Look at its last run in AgentExecutor.log, and test the script as SYSTEM on this device (PsExec from Sysinternals: psexec -s -i powershell.exe).') }
+            $sid = Get-StoreId $State.Policy; if ($sid) { $v.Fix.Add("Check that the Store app can be found from this device: winget search --id $sid --source msstore") }
+            $v.Fix.Add('Sync the device in the Company Portal and analyse again. If the check fails again, restart the Intune service (Restart-Service IntuneManagementExtension) and analyse again.')
+        }
         return $v
     }
     $appl = $State.Applicability; $applText = $null
@@ -598,7 +638,33 @@ function Get-Verdict {
     if ($State.ScheduleStart -and $State.ScheduleStart -gt $Now) { $v.Headline = "Scheduled, starts at $($State.ScheduleStart.ToString('yyyy-MM-dd HH:mm'))"; $v.Stage = 'Schedule'; return $v }
     if ($State.BlockedBy) { $v.Headline = 'Waiting for another app to finish first'; $v.Stage = 'Dependency'; $v.Why.Add("Blocking app ID: $($State.BlockedBy)"); return $v }
     if ($State.InGrs) { $v.Headline = 'Waiting for the 24 hour retry rule'; $v.Stage = 'Schedule'; $v.Why.Add("The last attempt started at $($State.GrsTime) and the app is still not detected. See: $($script:Url.Grs)"); return $v }
-    if ($State.CycleDone) { $v.Headline = 'Intune checked the app, but did not start the installer'; $v.Stage = 'Check-in'; $v.From = $State.CycleStart; $v.Why.Add("Last check: $($State.CycleStart.ToString('yyyy-MM-dd HH:mm')). Detection: $($State.Detection), requirements: $($State.Applicability). Look at the raw log lines in the report for the reason."); return $v }
+    if ($State.CycleDone) {
+        # Never only "look at the raw lines": say what the log proves, what it does not, and what to test next.
+        $v.Stage = 'Check-in'; $v.From = $State.CycleStart
+        $base = "Last check: $($State.CycleStart.ToString('yyyy-MM-dd HH:mm')). Detection: $(if ($State.Detection) { $State.Detection } else { 'not logged' }), requirements: $(if ($State.Applicability) { $State.Applicability } else { 'not logged' })."
+        if ($State.NoAction -and $State.Intent -eq 1) {
+            $v.Headline = 'Available app: Intune waits until somebody starts it in the Company Portal'
+            $v.Why.Add($base); $v.Why.Add('AppActionProcessor.log: "No action required for app". For an available app this is normal until the user clicks Install.')
+            $v.Fix.Add('Start the installation in the Company Portal, then watch the app here.')
+        }
+        elseif ($State.NoAction -and $State.Desired -eq 'NotPresent') {
+            $v.Headline = 'The app is assigned for removal and is not installed, so there is nothing to do'
+            $v.Why.Add($base); $v.Why.Add('AppActionProcessor.log: "No action required for app", and the wanted state is "not present".')
+        }
+        elseif ($State.NoAction) {
+            $v.Headline = 'Intune decided that nothing has to be done for this app'
+            $v.Why.Add($base); $v.Why.Add('AppActionProcessor.log: "No action required for app". Microsoft does not document this line. It is written when Intune sees the app in the wanted state.')
+            if ($State.Detection -ne 'Detected') { $v.Fix.Add('The app is not detected, but Intune sees no need to act. Check in Intune that the assignment is Required for this device or user, and that no assignment filter excludes the device.') }
+            $v.Fix.Add('Sync the device in the Company Portal and analyse again.')
+        }
+        else {
+            $v.Headline = 'Intune checked the app, but did not start the installer'
+            $v.Why.Add($base); $v.Why.Add('The log names no reason: no "No action required", no requirement, schedule or dependency line.')
+            $v.Fix.Add('Check in Intune that the assignment is Required for this device or user, and that no assignment filter excludes the device.')
+            $v.Fix.Add('Sync the device in the Company Portal. If nothing starts, restart the Intune service (Restart-Service IntuneManagementExtension) and analyse again.')
+        }
+        return $v
+    }
     if ($State.CycleStart) { $v.Status = 'IN PROGRESS'; $v.Headline = 'Intune is evaluating the app'; $v.Stage = 'Check-in'; $v.From = $State.CycleStart; return $v }
     $v.Headline = if ($State.Intent -eq 1) { 'Available app: start the installation in the Company Portal' } else { 'Policy received, Intune has not processed the app yet' }
     $v.Why.Add('The Intune Management Extension checks for apps about every hour and after a restart of its service.')
@@ -608,41 +674,41 @@ function Get-Verdict {
 # SIG # Begin signature block
 # MIIHIwYJKoZIhvcNAQcCoIIHFDCCBxACAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCBgLpaLm0Y7tg81
-# ySURp2G3oHfL0IasJSxq3wG1AE3hTaCCBBEwggQNMIICdaADAgECAgkA8Mdw4GBD
-# rBQwDQYJKoZIhvcNAQELBQAwKTEnMCUGA1UEAxMeSW50dW5lIEFwcCBXYXRjaCAo
-# c2VsZi1zaWduZWQpMB4XDTI2MTIxMTE0NDI1NVoXDTMxMTIxMjE0NDI1NVowKTEn
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCAhTPTz3mJ3Wa8K
+# w0HTTPAqS3t8vBNpjj4UY+2a3UZ7H6CCBBEwggQNMIICdaADAgECAgkA86de/ZMB
+# UgowDQYJKoZIhvcNAQELBQAwKTEnMCUGA1UEAxMeSW50dW5lIEFwcCBXYXRjaCAo
+# c2VsZi1zaWduZWQpMB4XDTI2MTIxMTE3MDcyMFoXDTMxMTIxMjE3MDcyMFowKTEn
 # MCUGA1UEAxMeSW50dW5lIEFwcCBXYXRjaCAoc2VsZi1zaWduZWQpMIIBojANBgkq
-# hkiG9w0BAQEFAAOCAY8AMIIBigKCAYEAx7vRFW3SVmpb6MMMnEbR5qwnjDOu0nRo
-# F5Z6xmpUE8586OPhSVUorzpZMGhIj22RW79oqfrIhXjmKCQ5XkKc9U5SUE3SSjcC
-# 8ZmBuLBeSK4N5ZOqaVrqwJbq5X8McbpMXx7fs44se0wiQGDYQ1yCLOY+E/O/gNdV
-# QFmLs91iQRBrxLnlxjfSRYEfqNHDyy4FtYIi8kW8uclIjI0vn9idJ4KhlSzYSCt8
-# LHfwRVOfkYV0cHIrqxnixgBIHHhFrkIZkJomoLXgS1PrIvKlFh9YZWMuYgE2gYAG
-# xv60PhL88+1bJj8SGLh9ONsZtgLncuX+bI5aUyAVFNxlhU2EtoOqj65n/qE5yXYk
-# x9XH/Es2tvxsnOJ/fZGCXj+54XX153CWWPbjt/3THaKiAYpEleT8TsI7RI8rX0Ll
-# ymW+8F0N79Rw6bHu+Skp+YaCQBH1ZdmO38HAm5ZauERYpgh3gZSSNE/EN7/Tgno0
-# KN0izH6tQt8VIv6l593AhuaQL+4PRfaRAgMBAAGjODA2MAwGA1UdEwEB/wQCMAAw
+# hkiG9w0BAQEFAAOCAY8AMIIBigKCAYEAnfWsf8iN6F9J0zF5qq2vJHa5J8dAGG9A
+# e9+0MkGDaB0RkI5AmHi/i7Dpto8DPMiRneZVGpL0roCejHfc7zzKgxO9dNiY/o2g
+# I8NDlvP7UnacRgAHO1GwRKmCf3uRe+0k8m7Rkbzau8QxHPYMbiOuYmp0CqWAKGLO
+# Mnxy/TGt1cLbVjA5Z+8iF7GsH8O7gtaXvfEuaOnacVfRvJyi0SWR2WZyf7sWlk+V
+# Zop6rGEHhlllVS5aey/Q3muBUOvEy0l2lfBlS29EyMaQnONNaRuWtM5P10AewNud
+# XU7UrUH+Vz5875RnHy44uGExZkjIpiCoyDfNTY797ORLm/Le7jsjRR7iSOBXsY9d
+# xpgN3wc+ug71H+ckeeR49JKUuI7LXvmTFUrHpWJEkHwtSlIbN9jvgMjK6ekG2VIW
+# /tjZ5l5DTSmxLgLJtlqnDUtUtq7pBZ3paQCADHqnslRq5K0mm4mQJs9cr0+D402C
+# L3PiQ2yb8Jbh118loTpme1GHfeKljFF1AgMBAAGjODA2MAwGA1UdEwEB/wQCMAAw
 # DgYDVR0PAQH/BAQDAgeAMBYGA1UdJQEB/wQMMAoGCCsGAQUFBwMDMA0GCSqGSIb3
-# DQEBCwUAA4IBgQBVMf0rjXmuHPZAs8FASCPOBBg5sit3PvwJxlXBwORVZ2LyRAPT
-# ao97YJX7lW3LGtlPB9GXMdvvXWZYW+1LxfbW9gWcNkVNOTBzs7vVmCE1B4s1WnpP
-# 15i4rPG6E0bpMZFGm3P1zkkTZKOZrREc4HESKqM+kEF75Ug1Nkh6QPNfIf6lr+DY
-# QQmHt+jXJaP7PPLqRrus/TDqh7h8i33JH2EFD40+tcWHiaLFKKURaBp89+r5rNFO
-# Bs+AxAGIA+SCDNNORL8jA2w3KsWfwdiV8EFGKYsyxwk3PNHoAv90WmAlMucX1op7
-# X2kGgA8uLgs92iJturiceL/MVnjiEUM96+E/IIn4h3AfwqyeWiq0EoqSQGL86YV+
-# 41UVDPaWxxLeIGVPmbfmqnpDZCSFNpTgHGJ1Sbs01i3opFPtn08jZ52jMfeAn2ks
-# LtscJ1zxkrfJ/oNBILvVvqUeVwqDFhsSKGMVf9o/SsVX+95ZA5aiB/t07xxqWMsP
-# cN2+rWuhQ8ZnLgExggJoMIICZAIBATA2MCkxJzAlBgNVBAMTHkludHVuZSBBcHAg
-# V2F0Y2ggKHNlbGYtc2lnbmVkKQIJAPDHcOBgQ6wUMA0GCWCGSAFlAwQCAQUAoIGE
+# DQEBCwUAA4IBgQCNxtmgOxzaxwNn94VYI65H4+F86Xvu/ql0qqzkx28dkRpAIhb/
+# IepqJHVfUoXhBUOe2+0uLw6c85/rZPyqUMEZUNRyHoYKsBcAs85clu9+4RjW0awt
+# g63rtJ4A/bsyA/xYgshHjGxFTaxBXGcDUCbVtcADCb8EpWq8IeXo1MHWu+deRjS6
+# GoVdr54duNmZhaMXm6+U17n8522uJZRkmiwYomptDwhWM4H0jTzuoVAODjG3C4Z0
+# 30yawIVmXz62LcGCiZgzNrWs20Jds80DstBz26MVKTXvvP0NTo88nVF9buI0gTQV
+# J4BWKMJqBB1EJJCjAEE8E+kwBHGTpqOlZlG2b/1ctXM3GmMypSLIGeAK1s2o+Aps
+# XF7k2sx93iVCf7CJB8+JsGsQlpahflalUhPGeSQjmpRP/Pq7izon/3qO02z81oLb
+# 5JaEEvm4ySaOGgJ/YNKLGwIVVJbffUry/0fcJ80WOXM4bIeeu0+RuqJVCI3i13OJ
+# 3l3RQ+SL32aLSsYxggJoMIICZAIBATA2MCkxJzAlBgNVBAMTHkludHVuZSBBcHAg
+# V2F0Y2ggKHNlbGYtc2lnbmVkKQIJAPOnXv2TAVIKMA0GCWCGSAFlAwQCAQUAoIGE
 # MBgGCisGAQQBgjcCAQwxCjAIoAKAAKECgAAwGQYJKoZIhvcNAQkDMQwGCisGAQQB
 # gjcCAQQwHAYKKwYBBAGCNwIBCzEOMAwGCisGAQQBgjcCARUwLwYJKoZIhvcNAQkE
-# MSIEIDwVQS2FoVRAdPTLcSiKd+54HhUb36spgdqwOcpMJH2kMA0GCSqGSIb3DQEB
-# AQUABIIBgGzii3loVVJ5iY/ofJqCVQkYW155wRaIrj7d/NKUneMVokPYfRxfPPBU
-# V/Zat8IcaC/c46r8j8zwWOKU6GcvVXqCLjdDP1ku05oGvtsq7jatgvuW+ehott/S
-# ZZuPk6+Op7mcWXPVq7aIKLpsnmEx8BOEjAq+Ha+HN0uN4EDVl9TQL0n2stIJC1xl
-# Y9zkk250s+0Am3PEIZv78jgNJUmfp5Da8f4Bc7PhuKcUJjGGUnhywISd4wM8N/n3
-# VajXSPRxH2Y69s3Vb88PqW2ypq9zST2jqS6jl1dnDt/Y51l3scgL1wgZ9MTh5Nva
-# r3mgDyt+LlYXCMTcgg1PwqZ/eOp8pjqhzWt5YsIfQCGhxZ/cpNVHzEd9jyxLyIKU
-# M3EQYbKc6/BipU2h/gNPf2qancHxXzhOsGWRJoz7u37kcqMrgdl/WlSwQhASp2cx
-# Fsmct22PcO2JWKTPNvCdEpwj46eXdEYBGbzfBqiq6JgKT7Xu+MeoapNR8mBhPmPF
-# NmpawV4uUg==
+# MSIEIF55lV7RY8ZnN3EAbEFGlpnsuSTTJVBEXXOH8oAZV+5aMA0GCSqGSIb3DQEB
+# AQUABIIBgBdmmAj1GkL7/oGUPx5NWBn+AMQNVtqHdJOrK11xKz2Ky29uEVC3oNY5
+# wypanRIFGSjleWH0VFyDTx6jgCTwrfzs+z5qDxM4JFGORZxYjVteTtB1JCB/lCoP
+# ufTKYBe88bGTfHTvaqNjBaSoyaWhh8o4kjqJSkZbS44iXdoKtYKcaSqqhaeTYrgT
+# RRE3E7O2oLbSFctf3zbK5hskGvBU5/DOW1krUrDBW9W4EfDlesJqpae6F/iHHAOb
+# QNoTo9KkZnKmWOlhxLyTF37keDOdHagRtVuyzP3A5oWViniPdCgxZ3Gqdwdo6iVN
+# IfkkvIo/BynqA20JVpHxJYq/UClYEHGlURJoZn2qCKALLlkHUJL83k7fdgjMDxFP
+# nreAqaVVXM+XawtYxD6PnodfFIGtrJBMeGnixFSvtq86ZAaJJgzY/1A4eNwyAeu3
+# xJYGoU90LQI4EHhJvfirFXxG9fJed6VO9T8voKsoCSqjkviLi4VzFB3HeVQglwtr
+# dYGqKYvFfw==
 # SIG # End signature block
