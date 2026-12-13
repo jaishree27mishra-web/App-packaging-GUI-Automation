@@ -197,6 +197,99 @@ Describe 'AI answers are checked' {
     }
 }
 
+Describe 'A better AI opinion' {
+    BeforeAll {
+        $script:V1603 = [pscustomobject]@{ Status = 'FAILED'; Stage = 'Installer'; Headline = 'Fatal error during installation'; Code = [pscustomobject]@{ Title = 'Fatal error during installation'; Display = '1603 (0x80070643)' } }
+        $script:NotDetected = @($Begin) + $Run + '[Win32App] lpExitCode 0' + $NotFound + $Failed
+        function New-WebResult {
+            # One article that fits, as the article search would return it.
+            [pscustomobject]@{ Online = $true; Asked = 1; NoAnswer = @(); Query = '1603 msi'; Articles = @([pscustomobject]@{ Title = 'Error 1603 when you install a Windows Installer package'; Url = 'https://learn.microsoft.com/troubleshoot/windows-server/application-management/msi-installation-error-1603'; Source = 'Microsoft Learn'; Tier = 'Microsoft'; Date = $null
+                        Excerpt = 'Error 1603 happens when the folder is encrypted or SYSTEM has no rights.'; Fits = $true; FitWhy = 'It names 1603 in connection with Windows Installer (MSI).'; Advice = 'Grant SYSTEM full control on the folder.'; Opened = $true }) }
+        }
+    }
+    It 'asks for the failure and the cause apart, with rules for evidence, exit codes, steps and certainty' {
+        $p = New-AiPrompt (Get-Case $NotDetected) @()
+        foreach ($x in 'FAILURE:', 'CAUSE:', 'NOT THE CAUSE:', 'TEST:', 'win over A facts', 'Exit code 0 only means', 'Every step must fix or test the CAUSE', 'CERTAINTY high: an E fact names the cause') { $p | Should -Match ([regex]::Escape($x)) }
+        $p | Should -Match 'E\d+: Result chain of the last attempt: installer exit code 0\. The return codes of the app count it as: [^.]+\. Detection after the installation: NotDetected, wanted: Detected\.'
+        $p | Should -Match 'E\d+: Ruled out by the tool: A download problem'
+        $w = New-AiPrompt (Get-Case (@($Begin) + $Run + '[Win32App] lpExitCode 0' + $Found)) @()
+        $w | Should -Match 'Nothing failed'; $w | Should -Match 'RISK:'; $w | Should -Not -Match 'FAILURE:'
+    }
+    It 'marks a cause that only repeats the failure, and accepts a cause that explains it' {
+        $a = "FAILURE: The installer returned exit code 1603. [E1]`nCAUSE: A fatal error happened during the installation (1603). [E1]`nSTEP 1: Look at the custom action in the MSI log. [E2]`nCERTAINTY: high"
+        $r = ConvertFrom-AiAnswer $a $Prompt @() $V1603 'high'
+        $r.Failure | Should -Match '1603'; $r.FailureRefs | Should -Be 'E1'; $r.CauseIsSymptom | Should -BeTrue; $r.Certainty | Should -Be 'low'; "$($r.Warnings)" | Should -Match 'only repeats the failure'
+        $ok = ConvertFrom-AiAnswer "FAILURE: The installer returned exit code 1603. [E1]`nCAUSE: The custom action CA_CheckLicense failed. [E2]`nSTEP 1: Check the license file of the custom action. [E2]`nCERTAINTY: high" $Prompt @() $V1603 'high'
+        $ok.CauseIsSymptom | Should -BeFalse; $ok.CauseRefs | Should -Be 'E2'; $ok.Certainty | Should -Be 'high'; $ok.Warnings.Count | Should -Be 0
+        $open = ConvertFrom-AiAnswer "FAILURE: The installer returned 1603. [E1]`nCAUSE: not proven by the facts.`nCERTAINTY: medium" $Prompt @() $V1603 'high'
+        $open.CauseOpen | Should -BeTrue; $open.Certainty | Should -Be 'low'
+    }
+    It 'trusts the logs of this device more than articles' {
+        $r = ConvertFrom-AiAnswer "FAILURE: The installer returned 1603. [E1]`nCAUSE: An older version is still installed. [A1]`nSTEP 1: Remove the older version first. [A1]`nSTEP 2: Fix the license check of the custom action. [E2]`nCERTAINTY: high" $Prompt @() $V1603 'high'
+        "$($r.Warnings)" | Should -Match 'only from an article'; $r.Certainty | Should -Be 'low'
+        $r.Steps[0].ArticleOnly | Should -BeTrue; $r.Steps[1].ArticleOnly | Should -BeFalse
+        (ConvertFrom-AiAnswer "FAILURE: It failed.`nCAUSE: The license check failed. [E2]" $Prompt @() $V1603).Warnings -join ' ' | Should -Match 'no log line of this device for the failure'
+    }
+    It 'never reads exit code 0 as a successful installation' {
+        $det = [pscustomobject]@{ Status = 'FAILED'; Stage = 'Detection'; Headline = 'The app was not found after the installation' }
+        $bad = ConvertFrom-AiAnswer "FAILURE: The app was not detected. [E1]`nCAUSE: The installer returned exit code 0, so the app was installed correctly and the detection rule looks in the wrong folder. [E1]" $Prompt @() $det
+        "$($bad.Warnings)" | Should -Match 'reads exit code 0 as a successful installation'
+        $good = ConvertFrom-AiAnswer "FAILURE: The app was not detected. [E1]`nCAUSE: Exit code 0 only means that the installer ended; the detection rule looks in another folder. [E1]" $Prompt @() $det
+        "$($good.Warnings)" | Should -Not -Match 'exit code 0'
+    }
+    It 'sets the certainty by fixed rules, not by how sure the AI sounds' {
+        $a = "FAILURE: The installer returned 1603. [E1]`nCAUSE: The custom action CA_CheckLicense failed. [E2]`nSTEP 1: Check the license file of the custom action. [E2]`nCERTAINTY: high, the MSI log names it."
+        $m = ConvertFrom-AiAnswer $a $Prompt @() $V1603 'medium'
+        $m.Certainty | Should -Be 'medium'; $m.CertaintyGiven | Should -Be 'high'; $m.LoweredWhy | Should -Match 'no log of this attempt names the cause'
+        (ConvertFrom-AiAnswer $a $Prompt @() $V1603 'high').Certainty | Should -Be 'high'
+        (ConvertFrom-AiAnswer ($a -replace 'high, the', 'low, the') $Prompt @() $V1603 'high').Certainty | Should -Be 'low' -Because 'the tool never raises the certainty of the AI'
+    }
+    It 'keeps general advice, guesses and article-only steps out of the solution, and shows why' {
+        $an = Get-Case $Fail1603; $p = New-AiPrompt $an @()
+        $e = ([regex]::Match($p, '(?m)^(E\d+): Lines around the first error')).Groups[1].Value; $cmd = ([regex]::Match($p, '(?m)^(E\d+): Install command')).Groups[1].Value
+        $a = "FAILURE: The installer returned 1603. [$e]`nCAUSE: A custom action of the MSI fails when it runs as SYSTEM. [$e]`nSTEP 1: Restart the device.`nSTEP 2: Restart the device and try again. [A1]`nSTEP 3: Run the MSI as SYSTEM with a verbose log and search for Return value 3. [$e]`nTEST: psexec.exe -s -i msiexec.exe /i ContosoReader.msi /qn [$cmd]`nCERTAINTY: high, rule high."
+        $an.Ai = [pscustomobject]@{ Used = $true; Cloud = $false; Engine = 'Foundry Local'; Model = 'test'; Answer = $a; Problem = ''; Prompt = $p }
+        $sol = Get-Solution $an
+        @($sol.Steps | Where-Object { $_.Kind -eq 'AI' }).Text | Should -Be 'Run the MSI as SYSTEM with a verbose log and search for Return value 3.'
+        $sol.Ai.Check.Certainty | Should -Be 'medium' -Because 'the logs show the failure, but no log names the cause'
+        $sol.Ai.Check.TestCommand | Should -Match '^psexec'
+        $rows = @(Get-AiOpinionRow $sol); "$($rows.Sub)" | Should -Match 'Guess: the AI named no evidence'; "$($rows.Sub)" | Should -Match 'Test suggested by the AI'
+        $g = ConvertFrom-AiAnswer "FAILURE: It failed. [E1]`nCAUSE: The license check failed. [E2]`nSTEP 1: Restart the device. [A1]`nSTEP 2: Reinstall the app." $Prompt @() $V1603
+        $g.Steps[0].Generic | Should -BeTrue; $g.Steps[0].ArticleOnly | Should -BeTrue; $g.Steps[1].Guess | Should -BeTrue
+    }
+    It 'lets the AI judge each article, and shows it next to the article' {
+        $an = Get-Case $Fail1603; $an.Web = New-WebResult; $p = New-AiPrompt $an @()
+        $p | Should -Match "(?m)^A1: Microsoft article 'Error 1603 when you install"; $p | Should -Match '(?m)^A1: <fits or does not fit this case'
+        $e = ([regex]::Match($p, '(?m)^(E\d+): Lines around the first error')).Groups[1].Value
+        $an.Ai = [pscustomobject]@{ Used = $true; Cloud = $false; Engine = 'Foundry Local'; Model = 'test'; Prompt = $p; Problem = ''
+            Answer = "FAILURE: The installer returned 1603. [$e]`nCAUSE: not proven by the facts.`nA1: does not fit, it describes another incident with an encrypted folder.`nCERTAINTY: low" }
+        $sol = Get-Solution $an
+        $sol.Ai.Check.Articles[0].Fits | Should -BeFalse; $sol.Ai.Check.Articles[0].Url | Should -Match 'msi-installation-error-1603'
+        $art = @(Get-SolutionBlock $sol | Where-Object { $_.Title -eq 'Articles reviewed' })[0]; "$($art.Lines.Text)" | Should -Match 'The AI on this article: does not fit'
+        $h = New-Object Text.StringBuilder; Add-SolutionSection $h $sol; $h.ToString() | Should -Match 'The AI on this article'
+        Get-SolutionText $sol | Should -Match 'A1, Error 1603 when you install'
+    }
+    It 'says when the explanation of a cause comes from an article, as a real small model did' {
+        $p2 = "E1: [Win32App] lpExitCode 1603`nE2: Error code: 1603 (0x80070643). Known meaning: Fatal error during installation.`nA1: Microsoft article 'Error 1603': Error 1603 happens when the folder is encrypted, the drive is a substituted drive, or SYSTEM has no Full Control rights on the folder."
+        $a = "FAILURE: The Windows Installer (MSI) failed during the installation. [E1]`nCAUSE: The installer exit code 1603 indicates a fatal error during installation, which could be due to the folder being encrypted, the drive being a substituted drive, or SYSTEM having no Full Control rights on the folder. [E2, A1]`nCERTAINTY: Medium, because the known meaning of the error code supports the cause."
+        $r = ConvertFrom-AiAnswer $a $p2 @() $V1603 'medium'
+        $r.CauseFromArticle | Should -BeTrue; "$($r.Warnings)" | Should -Match 'explanation in the cause comes from an article \(A1\)'; $r.Certainty | Should -Be 'medium'; $r.CertaintyWhy | Should -Match '^The known meaning'
+        (ConvertFrom-AiAnswer "FAILURE: It failed. [E1]`nCAUSE: The custom action CA_CheckLicense failed. [E2, A1]" $Prompt @() $V1603).CauseFromArticle | Should -BeFalse
+    }
+    It 'warns when the AI writes only fact numbers or copies the form, as a real small model did' {
+        $a = "FAILURE: The detection rule did not find the app after installation.`nCAUSE: [E2, E3]`nNOT THE CAUSE: [E1]`nSTEP 1: <an action that fixes the cause> [E numbers]`nTEST: [E1, E2]`nCERTAINTY: <medium>, <the rule you used>"
+        $r = ConvertFrom-AiAnswer $a $Prompt @() $V1603 'medium'
+        "$($r.Warnings)" | Should -Match 'only fact numbers under CAUSE'; "$($r.Warnings)" | Should -Match 'only fact numbers under TEST'
+        $r.Cause | Should -BeNullOrEmpty; $r.Steps.Count | Should -Be 1; $r.Steps[0].Text | Should -BeNullOrEmpty; $r.CertaintyGiven | Should -Be 'medium'
+    }
+    It 'shows the checked answer in the console too, without invented links' {
+        $an = Get-Case $Fail1603; $p = New-AiPrompt $an @()
+        $an.Ai = [pscustomobject]@{ Used = $true; Cloud = $false; Engine = 'Foundry Local'; Model = 'test'; Problem = ''; Prompt = $p; Answer = "FAILURE: It failed. [E2]`nCAUSE: See https://contoso-fixes.example/x for the cause. [E2]`nCERTAINTY: high" }
+        $out = Write-AiText $an.Ai $an 6>&1 | Out-String
+        $out | Should -Not -Match 'https://contoso-fixes'; $out | Should -Match 'link removed'; $out | Should -Match 'a link to contoso-fixes\.example'
+    }
+}
+
 Describe 'Articles' {
     It 'uses an article only when it is about installing an app, not because the number appears' {
         (Test-ArticleFit 'Exchange Server setup error 1603' 'The Exchange Server setup fails with 1603.' '1603').Fits | Should -BeFalse
@@ -267,8 +360,12 @@ Describe 'Device overview' {
 }
 
 Describe 'Test record and ratings' {
-    BeforeAll { $script:n = 0; function New-TestDb { $script:n++; $f = Join-Path $TestDrive "sdb$($script:n)\test.db"; (Initialize-Database $f @()).Ok | Should -BeTrue; $f } }
-    AfterAll { $script:DbPath = $null }
+    BeforeAll { $script:SaveCopiedLogs = $true; $script:n = 0; function New-TestDb { $script:n++; $f = Join-Path $TestDrive "sdb$($script:n)\test.db"; (Initialize-Database $f @()).Ok | Should -BeTrue; $f } }
+    AfterAll { $script:DbPath = $null; $script:SaveCopiedLogs = $false }
+    It 'never saves copied logs as a test run of this computer' {
+        $script:SaveCopiedLogs = $false
+        try { Save-TestResult ([pscustomobject]@{ Live = $false; Verdict = [pscustomobject]@{ Status = 'SUCCESS'; Tested = $true } }) | Should -Match '^Not saved: these logs come from another computer' } finally { $script:SaveCopiedLogs = $true }
+    }
     It 'upgrades a database of version 1 without losing data' {
         $f = New-TestDb
         Invoke-Db { param($sql) & $sql 'DROP TABLE Vote'; & $sql 'DROP TABLE TestRun'; & $sql "UPDATE Info SET Value = '1' WHERE Name = 'SchemaVersion'"; & $sql "INSERT INTO App VALUES ('k1', 'Contoso Reader 1.0', '2026-11-01 10:00:00', '2026-11-01 10:00:00', 1, 0)" } | Out-Null
@@ -332,45 +429,44 @@ Describe 'Fewer mistakes' {
         (Get-Command (Join-Path $PSScriptRoot '..\Watch-IntuneApp.ps1')).Parameters.ContainsKey('SelfCheck') | Should -BeTrue
     }
 }
-
 # SIG # Begin signature block
 # MIIHIwYJKoZIhvcNAQcCoIIHFDCCBxACAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCDfNciC8tfEct1D
-# xsB4PpOZB925hGVSR4BYt1eh1KK926CCBBEwggQNMIICdaADAgECAgkAzciEtX5Q
-# eekwDQYJKoZIhvcNAQELBQAwKTEnMCUGA1UEAxMeSW50dW5lIEFwcCBXYXRjaCAo
-# c2VsZi1zaWduZWQpMB4XDTI2MTIxMTE4MTU1MFoXDTMxMTIxMjE4MTU1MFowKTEn
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCAYNTX/IkRKwrMZ
+# 4WgdMYBlvgy/HYLE9W+hPdOn28cQvKCCBBEwggQNMIICdaADAgECAgkA/cDR8bL0
+# YiAwDQYJKoZIhvcNAQELBQAwKTEnMCUGA1UEAxMeSW50dW5lIEFwcCBXYXRjaCAo
+# c2VsZi1zaWduZWQpMB4XDTI2MTIxMjA4Mjk1M1oXDTMxMTIxMzA4Mjk1M1owKTEn
 # MCUGA1UEAxMeSW50dW5lIEFwcCBXYXRjaCAoc2VsZi1zaWduZWQpMIIBojANBgkq
-# hkiG9w0BAQEFAAOCAY8AMIIBigKCAYEAqkgfRIbOam2IkDj3V8ZdS0dt8fFoJH88
-# 30ahNvgMrce0VeqyOnEXdZwo/yoQ27kF7xSeLhazevFXqGPHuFDs7nm4gw7IHwkP
-# tZQ/osBE8L6MKOpslqyE51+IZ98PIGQa9tXplS7foy1vrt1k3KBRPneWevpSOElK
-# ywHbMxFRKGnmbq9PkozAmDknBxREhuJlIsnBvUlNNZM0ne+ITL9jvgCkFWcygs2F
-# edate1QgIS2UICXyYdXmftZC1kB58ceSIEf2YbEMNDOUQcU6y2kDawPZUxJHDjfx
-# pUKw/5lIn5GDpOewMtL20BmDtJB1CTqfPUWQGpyg5p9sGIlE/44lQTTbyJZj81wy
-# QljqsNLBydtpAjonKSBd3u6yWuJx/kYJLgXiehSWs48wAtNKwZCzX4+ch0Q8XRR9
-# 79sxuqa7dYFtxDM8FqLg2Mm9y3a2+blhLTMG6vCRngkl1ncCT9JaVXc7x6j85D8n
-# Z3fHDqnpTM+GAhXL0+s+YdKc0jTaxZj1AgMBAAGjODA2MAwGA1UdEwEB/wQCMAAw
+# hkiG9w0BAQEFAAOCAY8AMIIBigKCAYEA27CJxI4me+XvaIJqj5+aFGaUipNFzkS2
+# cWe4TsjC8tCpDhZU49zFwjHspUSIJ3Qi78dhqzK45KLGCPh+5xOlVJbgBNFYIb6i
+# TInpCAJeCQm69aTVJnR8wuU898xETfqGYJQfCOf85fqJaGFn2OQYYhrviVEHMgh7
+# DcX+eKQDAsML7EfTAy/n3KdFWt6Tbes9n0UdWoahACpxjWuRi2voYbAx24MjBKV0
+# iG3pejQuD5pKeFsVfQ8Bx81NjNqftXv92a9Ru4iIwPfZ7QvXp9TdNwQQZBCIyp+8
+# Nvll47f9QcyNRWx18ixBEOVnnlM4P/cS+/BjhOKtNl/1NUC2M6jxCq7pLJRFpKRO
+# 85gCi0+UsqoCO7cN1tWPS69wcBrI/cBqQxq6WM/Jo1WF8DzmNpQtuELhavLLParC
+# bl2RFqFxbSY2D1ehieIdD02ak/t1uGsQz0yZigCM+uwHyM5TfLisVO4Z4BS4l+f2
+# 9bI+8FiJ/5cqV/UMuhykYbL0wN22CXqRAgMBAAGjODA2MAwGA1UdEwEB/wQCMAAw
 # DgYDVR0PAQH/BAQDAgeAMBYGA1UdJQEB/wQMMAoGCCsGAQUFBwMDMA0GCSqGSIb3
-# DQEBCwUAA4IBgQCiFOtE9+phlaEivnsVfOilFnW8lN5Dgx+50jRCrNW77s4+7qFZ
-# XEIYrvKgblkLstHMOttRLT1pTXY4pvPP8XEOwBnX5pQqrxXLD8S4hIVMDCKgq/1W
-# 67EUHiRrATyLn8kXq5lzeUYKqN5HIAa/12McxqccNbMY5DpoT0FSOV9bOL1RnXDx
-# 9GuGgNzeJAL//uRjVZxUFPoasBMYHNLX8ucaGekiAegKM9CUnfln3KiLz64p3vjG
-# 4CKbpjvLtMV9lPebQE42IcVXDcQaKnIoN3S9eiEkHdbqLMRYT16Y3dywF32DkwJP
-# tHyoUJ5LfJ6TXVdNZT4wvgttFQ9dhZTewithr8QqLNbjWTjxRB97W+zBJpAzY/Zz
-# O6MwfIOCmq1K3WnBg65/sj6zdt614vU0ur/Pom67w5tPFzgYJvEYNxVx91u0jzHH
-# HCWfw/nRJaSm9a6VSs70x5O6amih7zQ4nXO5Iojb0M+pfJGrGHfkWG6IDTl9e4P/
-# RZNJms3tr5A1bMYxggJoMIICZAIBATA2MCkxJzAlBgNVBAMTHkludHVuZSBBcHAg
-# V2F0Y2ggKHNlbGYtc2lnbmVkKQIJAM3IhLV+UHnpMA0GCWCGSAFlAwQCAQUAoIGE
+# DQEBCwUAA4IBgQDBSkVyY4XMKfWQ5aLfJv7iVI00nYunayfPeQ3nK5Dvwiv2Mpaq
+# XNAWNSZBLqknfl6hTs1FMu23XP6Nhi4QO2x0RchVNMlPIwyYYLDZGiikl5IPmBIo
+# e4s9/pNLeLP0X/Id3R8CsPCG9/Md6Q9L8tvwWX5OHeLsLWOwviMmXdU6NyRENxQy
+# pNrncBUeWaZxC+h2s7CGLUfl/otwx5ZpJv+0S96wDwDmIJ9Ck7CrfBvG/zw1Jjp/
+# eiDa7fAZfgUywi6lyo/30ZSpp5jitbnx6Vkq+fKdmbHif1JVCv8TFd1nzF/5vTso
+# Gtdd6N6GXzghAZFiUzM8Mqk4pQOQNQN1MEzSdAHOK/igNE411ILzyr1Bh4f51oNg
+# KIjYtIm5fm6Q5gNPBQJzu0wjcF5qaw26iHk3RqT1wVowwxD6rSnGcgTQxotEUerF
+# JQ5JQJIweHDjf0rfHJH87+09nLmGQFAnOnHAZJJ6XN8IwyheQiq8jGNFrc0SRm1T
+# xkDVdY2JzIV8gUYxggJoMIICZAIBATA2MCkxJzAlBgNVBAMTHkludHVuZSBBcHAg
+# V2F0Y2ggKHNlbGYtc2lnbmVkKQIJAP3A0fGy9GIgMA0GCWCGSAFlAwQCAQUAoIGE
 # MBgGCisGAQQBgjcCAQwxCjAIoAKAAKECgAAwGQYJKoZIhvcNAQkDMQwGCisGAQQB
 # gjcCAQQwHAYKKwYBBAGCNwIBCzEOMAwGCisGAQQBgjcCARUwLwYJKoZIhvcNAQkE
-# MSIEILYlDUlbes8qA0ggTWAaJz1z+TjXUsfLUbHIYVblViGbMA0GCSqGSIb3DQEB
-# AQUABIIBgAnNSVHiefIIzsNqN8jFU1P2ql8jxRjvmYoIupPc9V0DOXYrKJqg3B2J
-# p4K2A1458hgvc1IeZ0suxHeEX7fptjQ86oAihq3HTXmU7lBqSfoex9yuLl4MTnz3
-# bz6kk8YOBIg5X6dJugGlV6efaQXG4e3+PIvud5X79rjP8hjdrGgiEBm7kfeUJx32
-# OEVtIMSzKe8JB3bCZEgEsyejqO5KywSMku8zG/QlyKpc4CLH7oAYwJplM4yuwR4d
-# G2yM2QsjBOfh0CLCE/D0nqBgxfe5V8cjQkUyxPTr0QZ0qmJQDzE6cS2vj8jyyyq0
-# 7DjjQcPoBMAQrt9me1loxykcqsE9ITvoGzj+kW4Yvyiw2/UBU+xhkGUJO2aGAR69
-# FtB/5JnB2EPmUoeiJQwtw0bJjPU4zb951xcG9dY4gfBZdwb1Qg6fSmvCFPvhQw7p
-# g/o8hdm1xcpjLb2GLLMwrFOygGWc5M2HwxTM8mH7JMt1qe765ooTuZGrimDe8KKI
-# r3T+gsu2eg==
+# MSIEICqnEtXlVJ4UaKMlnJh/mL0foK3yJ+tbqi5pfcylJyKQMA0GCSqGSIb3DQEB
+# AQUABIIBgGhqG6v+iQCltdryexfA52ZxmzroyfW2zMSkF5ISRbK7sxaZO9SZ2GoL
+# IxWfrWS6/ft7lQHC/rhILX/ecjSbGjzUCGSQ9/xm5iwMNQDClLOleQOH/51tz44o
+# T4uIG/qPWNJmIZbNSDV5Y2H69A1ktaYAWFg2VtiyFPho4P6kRXmhwN7jAgKHdLwP
+# QBS9OQEXihp3UCV3dz7/DN9UXjSgSO6pJm8q5KScCqRN82hNuYDBfBNyD+4hOyjS
+# +k66+vrWga/5mbWceED1K+GYbK2FD4ZOiZ9TL2yB43eaO4Ckz3rbpGTRRXhyht1a
+# gKJkThgJ2zJ1+BX31CgNC5yQqGqj2jIfHGR2xSgLAaL7yMFEG44FEI4E1i+1vgcU
+# oFwabT9DntOvsOU1lc7LHDvxPjI++QjK94yAtlusIoYxpil972k/FYcFHRNuedd7
+# dDM3Q7MpPVuHpa2EbXU2b3MpuINr08Q3XiNfocbUoqrgFsmw4y1A4dn3M8IMEqRc
+# AiHNUTH0rQ==
 # SIG # End signature block

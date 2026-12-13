@@ -37,7 +37,11 @@ function Get-PackageCheck {
 
     # Last test
     $v = $an.Verdict
-    if ($v.Status -eq 'SUCCESS' -and $v.Tested) { & $add (New-CheckItem 'Last test' 'Passed' -Text 'The last installation on this device worked.' -Evidence $v.Headline) }
+    # An uninstall test (intent 4) is judged as an uninstall: no match of the rule is the expected result.
+    $un = [int]$an.State.Intent -eq 4
+    if ($un -and $v.Status -eq 'SUCCESS') { & $add (New-CheckItem 'Last test' 'Passed' -Text 'The last uninstall on this device worked.' -Evidence $v.Headline) }
+    elseif ($un -and $v.Status -eq 'FAILED') { & $add (New-CheckItem 'Last test' 'Finding' 'High' "The last uninstall failed: $($v.Headline)" -Evidence $(if ($v.Code) { "Code $($v.Code.Display)" }) -Fix 'Fix the uninstall command first. The tab Logs & solution shows the steps.') }
+    elseif ($v.Status -eq 'SUCCESS' -and $v.Tested) { & $add (New-CheckItem 'Last test' 'Passed' -Text 'The last installation on this device worked.' -Evidence $v.Headline) }
     elseif ($v.Status -eq 'FAILED') { & $add (New-CheckItem 'Last test' 'Finding' 'High' "The last installation failed: $($v.Headline)" -Evidence $(if ($v.Code) { "Code $($v.Code.Display)" }) -Fix 'Fix the error first. The tab Logs & solution shows the steps.') }
     else { & $add (New-CheckItem 'Last test' 'Not checked' -Text "No final result of a test installation on this device yet ($($v.Status.ToLowerInvariant()))." -Fix 'Install the app once on a test device while the tool runs.') }
 
@@ -76,7 +80,8 @@ function Get-PackageCheck {
             if ($r.Hint -match 'exactly this version') { continue }
             & $add (New-CheckItem 'Detection rule' 'Finding' $sev $r.Hint -Evidence "$($r.Rule). On the device: $($r.Actual)")
         }
-        $installed = $v.Status -eq 'SUCCESS' -or ($main -and $v.Status -ne 'FAILED')
+        $installed = -not $un -and ($v.Status -eq 'SUCCESS' -or ($main -and $v.Status -ne 'FAILED'))
+        if ($un) { foreach ($r in @($an.Rules | Where-Object { $_.Result -eq 'Match' })) { & $add (New-CheckItem 'Detection rule' 'Finding' 'High' 'The rule still finds the app after the uninstall.' -Evidence "$($r.Rule). On the device: $($r.Actual)" -Fix 'Check that the uninstall command removes what the rule looks for, or fix the rule.') } }
         foreach ($r in @($an.Rules | Where-Object { $_.Result -eq 'No match' -and $_.Type -ne 'Script' -and -not $_.Hint })) {
             if ($installed) { & $add (New-CheckItem 'Detection rule' 'Finding' 'High' 'The rule does not match what was installed.' -Evidence "$($r.Rule). On the device: $($r.Actual)" -Fix 'Open the Changes tab: it suggests a rule from what the installer really wrote.') }
         }
@@ -159,7 +164,8 @@ function Get-PackageCheck {
     if (-not ($list | Where-Object { $_.Area -in 'Relations', 'Requirements' })) { & $add (New-CheckItem 'Requirements and relations' 'Passed' -Text "$(if ($rel.Count) { "$(Format-Count $rel.Count 'relation') found, none blocks another." } else { 'No dependency or supersedence.' })$(if ($an.State.Applicability -eq 'Applicable') { ' The device meets the requirements.' })") }
 
     # What the installation brought: signatures, runtimes, time
-    if ($adv) {
+    if ($un) { & $add (New-CheckItem 'Signatures and files' 'Not checked' -Text 'Not checked in an uninstall run. The install run checks the files and signatures.') }
+    elseif ($adv) {
         foreach ($x in @($adv.Checks | Where-Object { $_.Text -match '^Without a signature' })) { & $add (New-CheckItem 'Signatures' 'Finding' 'Low' $x.Text -Evidence 'Recorded installation' -Fix 'Ask the security team if App Control or AppLocker allows these files.') }
         if (-not ($list | Where-Object { $_.Area -eq 'Signatures' })) { & $add (New-CheckItem 'Signatures' 'Passed' -Text 'All new programs and DLLs are signed.' -Evidence 'Recorded installation') }
         foreach ($x in @($adv.Checks | Where-Object { $_.Level -eq 'Warn' -and $_.Text -match '^(Written after|The installer ran, but no new|The installation took|The app brings its own updater|Shared files were replaced|Installs certificates|Opens the firewall)' })) { & $add (New-CheckItem 'Installation' 'Finding' 'Medium' $x.Text -Evidence 'Recorded installation') }
@@ -167,16 +173,26 @@ function Get-PackageCheck {
     if ($an.Suspect -and $an.Suspect.Named -and $an.Suspect.Kind -in 'Missing', 'Component', 'Version', 'RegisterNeeds') { & $add (New-CheckItem 'Runtimes' 'Finding' 'High' $an.Suspect.Line -Evidence $an.Suspect.Source -Fix (@($an.Suspect.Fix) | Select-Object -First 1)) }
     $a = if ($an.State.Attempts.Count) { $an.State.Attempts[$an.State.Attempts.Count - 1] } else { $null }; $run = if ($a -and $a.Runs.Count) { $a.Runs[$a.Runs.Count - 1] } else { $null }
     $limit = if ($ex) { [int]$ex.MaxRunTimeInMinutes } else { 0 }
-    if ($run -and $run.ExitTime -and $a.Start -and $limit) {
+    if (-not $un -and $run -and $run.ExitTime -and $a.Start -and $limit) {
         $min = ($run.ExitTime - $a.Start).TotalMinutes
         if ($min -gt 0.6 * $limit) { & $add (New-CheckItem 'Install time' 'Finding' 'Medium' "The installation took $([math]::Round($min)) of $limit allowed minutes." -Evidence "Started $($a.Start.ToString('HH:mm', $c)), exit code at $($run.ExitTime.ToString('HH:mm', $c))" -Fix "Raise 'Installation time required' in Intune for slower devices.") }
         else { & $add (New-CheckItem 'Install time' 'Passed' -Text "The installation took $(if ($min -lt 1) { 'less than a minute' } else { (Format-Count ([int][math]::Round($min)) 'minute') }) of $limit allowed." ) }
     }
 
+    # Lifecycle: one install is not enough. A package is ready only when install and uninstall were both tested.
+    if (-not $store) {
+        $runs = @(try { Get-TestRecord -App $an.State.Name } catch { @() })
+        $okIn = @($runs | Where-Object { $_.Result -eq 'SUCCESS' -and "$($_.Headline)" -notmatch '(?i)removed|uninstall' }).Count -or ($v.Status -eq 'SUCCESS' -and $v.Tested -and -not $un)
+        $okUn = @($runs | Where-Object { $_.Result -eq 'SUCCESS' -and "$($_.Headline)" -match '(?i)removed|uninstall' }).Count -or ($un -and $v.Status -eq 'SUCCESS')
+        $miss = @($(if (-not $okIn) { 'a successful install' }), $(if (-not $okUn) { 'a successful uninstall' }), $(if (-not $rec) { 'a recorded installation' }) | Where-Object { $_ })
+        if ($miss.Count) { & $add (New-CheckItem 'Lifecycle' 'Not checked' -Text "Still missing: $($miss -join ', '). Test install, uninstall and reinstall while the tool runs.") }
+        else { & $add (New-CheckItem 'Lifecycle' 'Passed' -Text 'Install and uninstall were both tested successfully.' -Evidence 'Saved test runs') }
+    }
+
     $items = @($list | Sort-Object @{ e = { if ($_.Status -eq 'Finding') { 0 } elseif ($_.Status -eq 'Not checked') { 1 } else { 2 } } }, @{ e = { $script:CheckRank[$_.Severity] } })
     $high = @($items | Where-Object { $_.Status -eq 'Finding' -and $_.Severity -eq 'High' }).Count
     $mid = @($items | Where-Object { $_.Status -eq 'Finding' -and $_.Severity -eq 'Medium' }).Count
-    $open = @($items | Where-Object { $_.Status -eq 'Not checked' -and $_.Area -in 'Last test', 'Detection rule', 'Install command', 'Return codes', 'Run as' }).Count
+    $open = @($items | Where-Object { $_.Status -eq 'Not checked' -and $_.Area -in 'Last test', 'Detection rule', 'Install command', 'Return codes', 'Run as', 'Lifecycle', 'Left behind after uninstall', 'Signatures and files' }).Count
     $answer = if ($high) { 'Not ready' } elseif ($mid -or $open) { 'Ready with remarks' } else { 'Ready for production' }
     $why = if ($high) { "$(Format-Count $high 'serious finding') must be fixed first." } elseif ($mid) { "$(Format-Count $mid 'finding') should be fixed or accepted." } elseif ($open) { "$(Format-Count $open 'important check') could not run." } else { 'No serious finding, and the important checks ran.' }
     [pscustomobject]@{ Answer = $answer; Why = $why; Items = $items; High = $high; Medium = $mid; NotChecked = @($items | Where-Object { $_.Status -eq 'Not checked' }).Count; App = $an.State.Name }
@@ -328,41 +344,41 @@ function Get-TestVersion {
 # SIG # Begin signature block
 # MIIHIwYJKoZIhvcNAQcCoIIHFDCCBxACAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCCjqveWdVjs8tz4
-# GxbdanrPHsPfjHJHxabBcixh6/UIPaCCBBEwggQNMIICdaADAgECAgkAzciEtX5Q
-# eekwDQYJKoZIhvcNAQELBQAwKTEnMCUGA1UEAxMeSW50dW5lIEFwcCBXYXRjaCAo
-# c2VsZi1zaWduZWQpMB4XDTI2MTIxMTE4MTU1MFoXDTMxMTIxMjE4MTU1MFowKTEn
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCBqSlXI3zsPI37v
+# 98MSoc/YcsLs9bH2fRWUc4Xl02fxCKCCBBEwggQNMIICdaADAgECAgkA/cDR8bL0
+# YiAwDQYJKoZIhvcNAQELBQAwKTEnMCUGA1UEAxMeSW50dW5lIEFwcCBXYXRjaCAo
+# c2VsZi1zaWduZWQpMB4XDTI2MTIxMjA4Mjk1M1oXDTMxMTIxMzA4Mjk1M1owKTEn
 # MCUGA1UEAxMeSW50dW5lIEFwcCBXYXRjaCAoc2VsZi1zaWduZWQpMIIBojANBgkq
-# hkiG9w0BAQEFAAOCAY8AMIIBigKCAYEAqkgfRIbOam2IkDj3V8ZdS0dt8fFoJH88
-# 30ahNvgMrce0VeqyOnEXdZwo/yoQ27kF7xSeLhazevFXqGPHuFDs7nm4gw7IHwkP
-# tZQ/osBE8L6MKOpslqyE51+IZ98PIGQa9tXplS7foy1vrt1k3KBRPneWevpSOElK
-# ywHbMxFRKGnmbq9PkozAmDknBxREhuJlIsnBvUlNNZM0ne+ITL9jvgCkFWcygs2F
-# edate1QgIS2UICXyYdXmftZC1kB58ceSIEf2YbEMNDOUQcU6y2kDawPZUxJHDjfx
-# pUKw/5lIn5GDpOewMtL20BmDtJB1CTqfPUWQGpyg5p9sGIlE/44lQTTbyJZj81wy
-# QljqsNLBydtpAjonKSBd3u6yWuJx/kYJLgXiehSWs48wAtNKwZCzX4+ch0Q8XRR9
-# 79sxuqa7dYFtxDM8FqLg2Mm9y3a2+blhLTMG6vCRngkl1ncCT9JaVXc7x6j85D8n
-# Z3fHDqnpTM+GAhXL0+s+YdKc0jTaxZj1AgMBAAGjODA2MAwGA1UdEwEB/wQCMAAw
+# hkiG9w0BAQEFAAOCAY8AMIIBigKCAYEA27CJxI4me+XvaIJqj5+aFGaUipNFzkS2
+# cWe4TsjC8tCpDhZU49zFwjHspUSIJ3Qi78dhqzK45KLGCPh+5xOlVJbgBNFYIb6i
+# TInpCAJeCQm69aTVJnR8wuU898xETfqGYJQfCOf85fqJaGFn2OQYYhrviVEHMgh7
+# DcX+eKQDAsML7EfTAy/n3KdFWt6Tbes9n0UdWoahACpxjWuRi2voYbAx24MjBKV0
+# iG3pejQuD5pKeFsVfQ8Bx81NjNqftXv92a9Ru4iIwPfZ7QvXp9TdNwQQZBCIyp+8
+# Nvll47f9QcyNRWx18ixBEOVnnlM4P/cS+/BjhOKtNl/1NUC2M6jxCq7pLJRFpKRO
+# 85gCi0+UsqoCO7cN1tWPS69wcBrI/cBqQxq6WM/Jo1WF8DzmNpQtuELhavLLParC
+# bl2RFqFxbSY2D1ehieIdD02ak/t1uGsQz0yZigCM+uwHyM5TfLisVO4Z4BS4l+f2
+# 9bI+8FiJ/5cqV/UMuhykYbL0wN22CXqRAgMBAAGjODA2MAwGA1UdEwEB/wQCMAAw
 # DgYDVR0PAQH/BAQDAgeAMBYGA1UdJQEB/wQMMAoGCCsGAQUFBwMDMA0GCSqGSIb3
-# DQEBCwUAA4IBgQCiFOtE9+phlaEivnsVfOilFnW8lN5Dgx+50jRCrNW77s4+7qFZ
-# XEIYrvKgblkLstHMOttRLT1pTXY4pvPP8XEOwBnX5pQqrxXLD8S4hIVMDCKgq/1W
-# 67EUHiRrATyLn8kXq5lzeUYKqN5HIAa/12McxqccNbMY5DpoT0FSOV9bOL1RnXDx
-# 9GuGgNzeJAL//uRjVZxUFPoasBMYHNLX8ucaGekiAegKM9CUnfln3KiLz64p3vjG
-# 4CKbpjvLtMV9lPebQE42IcVXDcQaKnIoN3S9eiEkHdbqLMRYT16Y3dywF32DkwJP
-# tHyoUJ5LfJ6TXVdNZT4wvgttFQ9dhZTewithr8QqLNbjWTjxRB97W+zBJpAzY/Zz
-# O6MwfIOCmq1K3WnBg65/sj6zdt614vU0ur/Pom67w5tPFzgYJvEYNxVx91u0jzHH
-# HCWfw/nRJaSm9a6VSs70x5O6amih7zQ4nXO5Iojb0M+pfJGrGHfkWG6IDTl9e4P/
-# RZNJms3tr5A1bMYxggJoMIICZAIBATA2MCkxJzAlBgNVBAMTHkludHVuZSBBcHAg
-# V2F0Y2ggKHNlbGYtc2lnbmVkKQIJAM3IhLV+UHnpMA0GCWCGSAFlAwQCAQUAoIGE
+# DQEBCwUAA4IBgQDBSkVyY4XMKfWQ5aLfJv7iVI00nYunayfPeQ3nK5Dvwiv2Mpaq
+# XNAWNSZBLqknfl6hTs1FMu23XP6Nhi4QO2x0RchVNMlPIwyYYLDZGiikl5IPmBIo
+# e4s9/pNLeLP0X/Id3R8CsPCG9/Md6Q9L8tvwWX5OHeLsLWOwviMmXdU6NyRENxQy
+# pNrncBUeWaZxC+h2s7CGLUfl/otwx5ZpJv+0S96wDwDmIJ9Ck7CrfBvG/zw1Jjp/
+# eiDa7fAZfgUywi6lyo/30ZSpp5jitbnx6Vkq+fKdmbHif1JVCv8TFd1nzF/5vTso
+# Gtdd6N6GXzghAZFiUzM8Mqk4pQOQNQN1MEzSdAHOK/igNE411ILzyr1Bh4f51oNg
+# KIjYtIm5fm6Q5gNPBQJzu0wjcF5qaw26iHk3RqT1wVowwxD6rSnGcgTQxotEUerF
+# JQ5JQJIweHDjf0rfHJH87+09nLmGQFAnOnHAZJJ6XN8IwyheQiq8jGNFrc0SRm1T
+# xkDVdY2JzIV8gUYxggJoMIICZAIBATA2MCkxJzAlBgNVBAMTHkludHVuZSBBcHAg
+# V2F0Y2ggKHNlbGYtc2lnbmVkKQIJAP3A0fGy9GIgMA0GCWCGSAFlAwQCAQUAoIGE
 # MBgGCisGAQQBgjcCAQwxCjAIoAKAAKECgAAwGQYJKoZIhvcNAQkDMQwGCisGAQQB
 # gjcCAQQwHAYKKwYBBAGCNwIBCzEOMAwGCisGAQQBgjcCARUwLwYJKoZIhvcNAQkE
-# MSIEIM0u5o2e1Em+f8Og5Afmb+ASHWjqyYa41IXYuGSfNWnMMA0GCSqGSIb3DQEB
-# AQUABIIBgHfof3F04ZMheWak7abCCK4HFXkIC0YH0NcSa+BXMYtRXZqS8E9+Ivkf
-# C09hX1Q1wkxFWe+Cao58Qwq3FDa/vihh/QsUeJSIezelRbLDTiBrpuonry+5gAC0
-# 1W/r7wJg5UgqPEmisE1PkAtvVzOUSidY1kgGVlt8T/K6+xng1tADedNxb/fwNrvT
-# UzhBjl5OnTSEl0prNaptuzj6CVSWYslGbGp4Qj70VlzR5pWwKnT2eziQ653cvN2v
-# S2Uer+QkEtZePDkFL9Yr6L/FInhy5VIGwtpQ/S08o+tTEwqfz3eSZB2vqQ2nITLq
-# O4Cn8jkASI2d2NO0ZWncue6v042JrCB79PHW8zzrWfW12wklEuSB2e+rZVZcSJd9
-# /YKfvbZciNqo1SduciGIaLjHDUix44NFdTXA4LbdekgmsCvMD0pPAkyw6lREGAcK
-# Mvf/eLzioJLe+S2x1HUtEPdVkhDChDp5813eV3LUNL+r18atIlko2C1v3cLzaO0o
-# lgfqcOvp+Q==
+# MSIEIC7EYkw5N07FObnCAh7G8fUGYxx6wgKCmxIZsLLPkCVCMA0GCSqGSIb3DQEB
+# AQUABIIBgLz6d6RA5ZsGaJqm93PmScne+Eu2EXW/7c7wJJz2VYpY37U30iAwg+Ap
+# N8KiwYmQwmLIQACFLr2OHjbSUzqYHbkIge/ViyuJlTs+qQ2n7gyiHWuRTNkOYXl/
+# 1U6gnVMXd93evdVURFnWgGRlUAcVnEZlq+dknGEcoXAjYR5e3DCk3dSdhWWyxbgi
+# X8FY4lv4HLCFgv0qi7y8SbR6mo/zajM+N4BzSvtsJweUMapVG91WEdaJHWQjP3cp
+# 69GzBcukVRZkwgQ2CG97v2pvTUKDL2ko9c0UJHiNgWzf7xz6JBivbbYr9qTrStce
+# Y5LfftojSaWIuIaj8NPRbdUqxfSER5dpui42o8+HdTyrG1WCzkpdGUFAv9nffJ6p
+# W+2akKYMbGfLsfxQhqAC50zFQlSgELLDaZ57D29ipHw4ky/75e4nvSgRS6YK2iUM
+# FHmN7DbdS6DVwgavei1qhcfcy96ALX8S7m7HDrj6wjeqVIUJ9olo5M+KVGUyOTDN
+# 5VwmkujlOg==
 # SIG # End signature block

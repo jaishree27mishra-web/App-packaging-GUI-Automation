@@ -177,6 +177,7 @@ function New-AiFacts {
     $type = if ($an.PSObject.Properties['Installer'] -and $an.Installer) { $an.Installer.Name } else { '' }
     $e.Add("Deployed with $(if ($who -eq 'Intune') { 'Microsoft Intune' } else { "Microsoft $who" })$(if ($type) { ", installer type $type" }). Result: $($v.Status) - $($v.Headline). Stage: $($v.Stage).")
     if ($v.Code) { $e.Add("Error code: $($v.Code.Display). Known meaning: $($v.Code.Title).") }
+    $chain = Get-ResultChain $an; if ($chain) { $e.Add($chain) }
     if ($an.State.Policy.InstallCommandLine) { $e.Add("Install command: $($an.State.Policy.InstallCommandLine)") }
     $ex = ConvertFrom-JsonList "$($an.State.Policy.InstallEx)" | Select-Object -First 1
     if ($ex) { $e.Add("Runs as: $(if ([int]$ex.RunAs -eq 0) { 'the signed-in user' } else { 'SYSTEM' }). Maximum run time: $($ex.MaxRunTimeInMinutes) minutes.") }
@@ -191,16 +192,66 @@ function New-AiFacts {
     foreach ($p in @($an.PackageLogs | Where-Object { $_.PSObject.Properties['Detail'] -and $_.Detail } | Select-Object -First 2)) { $e.Add("$($p.Kind) $($p.Name): $(Limit-Line $p.Detail 300)") }
     if ($an.Suspect) { foreach ($x in ((Get-SuspectPrompt $an.Suspect) -split "`n" | Where-Object { $_ -and $_ -notmatch '^(Say|Do not)' } | Select-Object -First 3)) { $e.Add($x.TrimStart('-', ' ')) } }
     foreach ($b in @($an.Events | Where-Object { $_.Block -and $_.Related } | Select-Object -Last 1)) { $e.Add("Event $($b.Log) $($b.Id): $(Limit-Line $b.Message 260)") }
-    foreach ($r in @(Get-ArticleReview $an | Where-Object { $_.Fits -and ($_.Excerpt -or $_.Advice) } | Select-Object -First 3)) { $a.Add("$($r.Tier) article '$(Limit-Line $r.Title 90)': $(Limit-Line $r.Excerpt 260)$(if ($r.Advice) { " Recommends: $(Limit-Line $r.Advice 200)" })") }
+    if ($v.Status -eq 'FAILED') {
+        # What the tool already proved or ruled out, so the AI does not search there. Facts that are already above are skipped.
+        $nt = Get-NextTest $an
+        foreach ($x in @($nt.Proven | Where-Object { $_ -notmatch '^(The installer ran|Detection rule)' } | Select-Object -First 3)) { $e.Add("Proven by the tool: $x") }
+        foreach ($x in @($nt.Excluded | Select-Object -First 3)) { $e.Add("Ruled out by the tool: $x") }
+    }
+    foreach ($r in @(Get-AiArticle $an)) { $a.Add("$($r.Tier) article '$(Limit-Line $r.Title 90)': $(Limit-Line $r.Excerpt 260)$(if ($r.Advice) { " Recommends: $(Limit-Line $r.Advice 200)" })") }
     [pscustomobject]@{ Evidence = $e.ToArray(); Articles = $a.ToArray() }
+}
+
+function Get-ResultChain {
+    # Three different things: the exit code of the installer, what the return codes of the app make of it, and the detection after it.
+    param($Analysis)
+    $st = $Analysis.State; $a = if ($st.Attempts.Count) { $st.Attempts[$st.Attempts.Count - 1] } else { $null }
+    $run = if ($a -and $a.Runs.Count) { $a.Runs[$a.Runs.Count - 1] } else { $null }
+    if (-not $run -or $null -eq $run.ExitCode) { return '' }
+    $map = switch ("$($run.Mapping)") { 'Success' { 'success' } 'Failed' { 'failure' } 'SoftReboot' { 'success, a restart is needed' } 'HardReboot' { 'success, the device is restarted' } 'Retry' { 'try again later' } 'NotMapped' { 'not in the list, so failure' } default { 'not logged' } }
+    $want = if ($st.Intent -eq 4) { 'NotDetected (app removed)' } else { 'Detected' }
+    $det = if ($a.DetectionAfter) { $a.DetectionAfter } else { 'not logged' }
+    return "Result chain of the last attempt: installer exit code $($run.ExitCode). The return codes of the app count it as: $map. Detection after the installation: $det, wanted: $want."
+}
+
+function Test-AiSymptom {
+    # True when the cause of the AI only repeats the failure: nearly all of its words are already in the failure, the headline or the error code.
+    param([string]$Cause, [string[]]$Failure)
+    $stop = @('the', 'and', 'that', 'this', 'with', 'from', 'was', 'were', 'has', 'have', 'had', 'been', 'are', 'is', 'its', 'for', 'app', 'application', 'error', 'code', 'exit', 'because', 'due', 'which', 'when', 'then', 'there', 'not', 'did', 'does')
+    $words = { param([string]$t) @([regex]::Matches(("$t".ToLowerInvariant() -replace '\[[^\]]*\]', ' '), '[a-z0-9]{3,}') | ForEach-Object { $_.Value } | Where-Object { $stop -notcontains $_ } | ForEach-Object { $_ -replace '(ed|ing|s)$', '' } | Select-Object -Unique) }
+    $c = @(& $words $Cause); if (-not $c.Count) { return $false }
+    $f = @(& $words ($Failure -join ' '))
+    return (@($c | Where-Object { $f -contains $_ }).Count / $c.Count) -ge 0.75
+}
+
+function Get-AiFactText {
+    # The text of the E facts and of the A facts of a prompt, each as one string.
+    param([string]$Prompt)
+    $e = @(); $a = @()
+    foreach ($m in [regex]::Matches($Prompt, '(?m)^([EA])\d+:\s*(.*)$')) { if ($m.Groups[1].Value -eq 'E') { $e += $m.Groups[2].Value } else { $a += $m.Groups[2].Value } }
+    return [pscustomobject]@{ E = ($e -join ' '); A = ($a -join ' ') }
+}
+
+function Get-AiWordSource {
+    # Of the words in a sentence that are not already in the failure: how many are new, and how many of them are only in the article facts.
+    param([string]$Text, [string]$Known, [string]$EText, [string]$AText)
+    $words = { param([string]$t) @([regex]::Matches("$t".ToLowerInvariant(), '[a-z0-9]{4,}') | ForEach-Object { $_.Value -replace '(ed|ing|s)$', '' } | Select-Object -Unique) }
+    $stop = @('that', 'this', 'with', 'from', 'because', 'could', 'would', 'which', 'there', 'their', 'have', 'been', 'being', 'when', 'then', 'than', 'into', 'also', 'only', 'more', 'most', 'some', 'very', 'will', 'about', 'error', 'code', 'install', 'installation', 'installer', 'fail', 'failure', 'fatal', 'during', 'indicate', 'cause', 'due')
+    $k = @(& $words $Known); $e = @(& $words $EText); $a = @(& $words $AText)
+    $new = @(& $words $Text | Where-Object { $stop -notcontains $_ -and $k -notcontains $_ })
+    return [pscustomobject]@{ New = $new.Count; OnlyA = @($new | Where-Object { $a -contains $_ -and $e -notcontains $_ }).Count }
 }
 
 function ConvertFrom-AiAnswer {
     # Checks an AI answer against the facts it got: fixed structure, evidence numbers, and nothing that was not in the input.
     # A step without evidence is a guess. Links, error codes and file names that were not in the input are removed.
-    param([string]$Answer, [string]$Prompt, [string[]]$Urls = @(), $Verdict)
-    $r = [pscustomobject]@{ Structured = $false; Cause = ''; Steps = @(); Certainty = ''; CertaintyWhy = ''; Missing = ''; Removed = (New-Object System.Collections.Generic.List[string]); Warnings = (New-Object System.Collections.Generic.List[string]); Text = '' }
+    # The tool, not the AI, decides the certainty: logs of this device win over articles, and an article alone is never proof.
+    param([string]$Answer, [string]$Prompt, [string[]]$Urls = @(), $Verdict, [string]$EvidenceLevel = '')
+    $r = [pscustomobject]@{ Structured = $false; Failure = ''; FailureRefs = @(); Cause = ''; CauseRefs = @(); CauseIsSymptom = $false; CauseOpen = $false; CauseFromArticle = $false; NotCause = ''; NotCauseRefs = @(); Risk = ''; RiskRefs = @()
+        Test = ''; TestRefs = @(); TestCommand = ''; Articles = [System.Collections.Generic.List[object]]::new(); Steps = @(); Certainty = ''; CertaintyGiven = ''; CertaintyWhy = ''; LoweredWhy = ''; Missing = ''
+        Removed = (New-Object System.Collections.Generic.List[string]); Warnings = (New-Object System.Collections.Generic.List[string]); Text = '' }
     if (-not "$Answer".Trim()) { $r.Warnings.Add('The AI gave an empty answer.'); $r.Certainty = 'low'; return $r }
+    $failed = $Verdict -and $Verdict.Status -eq 'FAILED'
     $ids = @([regex]::Matches($Prompt, '(?m)^([EA]\d+):') | ForEach-Object { $_.Groups[1].Value })
     $clean = {
         param([string]$t)
@@ -215,31 +266,87 @@ function ConvertFrom-AiAnswer {
         }
         return $t
     }
+    # The fact numbers of one line, in [E2, A1] or (E2), and the line without them. "E2, 3" means E2 and E3.
+    $refRx = '[\[\(]\s*([EA]\d+(?:\s*(?:[,;/]|\band\b|\s)\s*[EA]?\d+)*)\s*[\]\)]'
+    $take = {
+        param([string]$t)
+        $refs = [System.Collections.Generic.List[string]]::new()
+        foreach ($m in [regex]::Matches($t, $refRx)) { $pre = 'E'; foreach ($x in ($m.Groups[1].Value -split '\s*(?:[,;/]|\band\b|\s)\s*')) { if ($x -match '^([EA])\d+$') { $pre = $Matches[1] } elseif ($x -match '^\d+$') { $x = "$pre$x" } else { continue }; if ($ids -contains $x -and -not $refs.Contains($x)) { $refs.Add($x) } } }
+        $rest = ([regex]::Replace($t, $refRx, '')) -replace '(?i)\[\s*(?:[EA]|fact)\s+numbers?\s*\]', ''
+        $rest = $rest.Trim().TrimEnd(',', ';').Trim()
+        # A copied placeholder of the form, such as <one sentence: why it failed>, is no answer. Brackets around an answer are removed.
+        if ($rest -match '^<\s*(one sentence|an action|the next action|one check|one risk|fits or does not fit|what information|only if a fact|low, medium or high)\b') { $rest = '' }
+        elseif ($rest -match '^<(.+)>$') { $rest = $Matches[1].Trim() }
+        return [pscustomobject]@{ Refs = $refs.ToArray(); Text = $rest }
+    }
     $unsafe = '(?i)\b(disable|turn off|switch off|stop|uninstall|remove|bypass)\b.{0,40}\b(antivirus|defender|firewall|uac|user account control|applocker|app control|wdac|smartscreen|tamper protection|security software)\b|set-executionpolicy\s+(unrestricted|bypass)|\b(delete|clear)\b.{0,20}\b(event )?logs?\b'
+    # Advice that fits every failure. It counts only when a fact of this device asks for it.
+    $generic = '(?i)^(?:try to |please )?(?:(?:restart|reboot)(?: the)? (?:device|computer|pc|machine|system)|re-?install(?:ing)? the app|(?:re-?deploy|redeploy|deploy) (?:the app )?again|(?:install|run) (?:all )?windows updates?|update windows|check (?:the )?(?:logs?|event viewer|event logs?)|contact (?:the )?(?:vendor|software vendor|support|microsoft)|sync (?:the device )?again|clear (?:the )?(?:cache|temp(?:orary)? files)|run sfc|run dism|make sure (?:the )?(?:device|computer) (?:meets|is up to date))\b'
     $text = (Format-AiText $Answer) -replace '(?s)<think>.*?</think>', ''
     $steps = [System.Collections.Generic.List[object]]::new(); $inSteps = $false
     foreach ($raw in ($text -split "`r?`n")) {
         $l = $raw.Trim().TrimStart('*', '#', ' ').Replace('**', ''); if (-not $l) { continue }
-        if ($l -match '^(?i)(cause|ursache)\s*[:\-]\s*(.+)$') { $r.Cause = & $clean $Matches[2].Trim(); $inSteps = $false; continue }
-        if ($l -match '^(?i)(certainty|confidence)\s*[:\-]\s*(.+)$') { $c = $Matches[2]; if ($c -match '(?i)\b(low|medium|high)\b') { $r.Certainty = $Matches[1].ToLowerInvariant() }; $r.CertaintyWhy = (& $clean ($c -replace '(?i)^\s*(low|medium|high)\s*[-:,.]?\s*', '')).Trim(); $inSteps = $false; continue }
-        if ($l -match '^(?i)(missing|what is missing)\s*[:\-]\s*(.+)$') { $r.Missing = & $clean $Matches[2].Trim(); $inSteps = $false; continue }
+        if ($l -match '^(?i)(failure|what failed|result|cause|ursache|not the cause|ruled out|risk|test|next test|certainty|confidence|missing|what is missing)\s*[:\-]\s*(.*)$') {
+            $label = $Matches[1].ToLowerInvariant(); $val = $Matches[2].Trim(); $inSteps = $false
+            if ($label -match '^(failure|what failed|result|cause|ursache|not the cause|ruled out|risk|test|next test)$' -and $val -and -not (& $take $val).Text -and @((& $take $val).Refs).Count) { $r.Warnings.Add("The AI wrote only fact numbers under $($label.ToUpperInvariant()), no sentence.") }
+            switch -Regex ($label) {
+                '^(failure|what failed|result)$' { $x = & $take $val; $r.Failure = & $clean $x.Text; $r.FailureRefs = $x.Refs }
+                '^(cause|ursache)$' { $x = & $take $val; $r.Cause = & $clean $x.Text; $r.CauseRefs = $x.Refs }
+                '^(not the cause|ruled out)$' { $x = & $take $val; if ($x.Text -notmatch '^(?i)(none|nothing|n/a|-)\.?$') { $r.NotCause = & $clean $x.Text; $r.NotCauseRefs = $x.Refs } }
+                '^risk$' { $x = & $take $val; if ($x.Text -notmatch '^(?i)(none|nothing|no risk|n/a|-)\.?$') { $r.Risk = & $clean $x.Text; $r.RiskRefs = $x.Refs } }
+                '^(test|next test)$' { $x = & $take $val; if ($x.Text -match $unsafe) { $r.Warnings.Add('The test of the AI was removed, because it would weaken a security setting or remove evidence.') } else { $r.Test = & $clean $x.Text; $r.TestRefs = $x.Refs; $r.TestCommand = Split-StepCommand $r.Test } }
+                '^(certainty|confidence)$' {
+                    if ($val -match '(?i)\b(low|medium|high)\b') { $r.CertaintyGiven = $Matches[1].ToLowerInvariant() }
+                    $why = (& $clean ($val -replace '(?i)^\s*<?\s*(low|medium|high)\s*>?\s*[-:,.]?\s*', '' -replace '^(?i)because\s+', '')).Trim()
+                    $r.CertaintyWhy = if ($why) { $why.Substring(0, 1).ToUpperInvariant() + $why.Substring(1) } else { '' }
+                }
+                default { $r.Missing = & $clean $val }
+            }
+            continue
+        }
+        if ($l -match '^\[?(A\d+)\]?\s*[:\-]\s*(.+)$' -and $ids -contains $Matches[1]) {
+            # The opinion of the AI about one article.
+            $id = $Matches[1]; $why = & $clean $Matches[2].Trim()
+            $fits = if ($why -match "(?i)\b(does not|doesn't|do not|don't|not)\s+fit|\bunrelated\b|\banother (incident|case|product|problem|error)\b|\bnot relevant\b|\bno fit\b|\bdifferent (case|problem|product|error)\b") { $false } elseif ($why -match '(?i)\bfits?\b|\brelevant\b|\bmatches\b') { $true } else { $null }
+            $r.Articles.Add([pscustomobject]@{ Id = $id; Fits = $fits; Why = $why; Title = ''; Url = '' }); continue
+        }
         if ($l -match '^(?i)steps?\s*:?\s*$') { $inSteps = $true; continue }
         $body = $null
         if ($l -match '^(?i)step\s*\d*\s*[:\-.)]\s*(.+)$') { $body = $Matches[1] } elseif ($inSteps -and $l -match '^(\d+[.)]|-)\s*(.+)$') { $body = $Matches[2] }
         if ($null -eq $body) { continue }
-        $refs = @(); foreach ($m in [regex]::Matches($body, '\[\s*([EA]\d+(?:\s*[,;/ ]+\s*[EA]?\d+)*)\s*\]')) { foreach ($x in ($m.Groups[1].Value -split '[,;/ ]+')) { if ($x) { $refs += $x.Trim() } } }
-        $valid = @($refs | Where-Object { $ids -contains $_ } | Select-Object -Unique)
-        $body = ($body -replace '\[\s*[EA]\d+(?:\s*[,;/ ]+\s*[EA]?\d+)*\s*\]', '').Trim().TrimEnd(',', ';')
-        if ($body -match $unsafe) { $r.Warnings.Add('A step of the AI was removed, because it would weaken a security setting or remove evidence.'); continue }
-        $steps.Add([pscustomobject]@{ Text = (& $clean $body); Refs = $valid; Guess = -not $valid.Count })
+        $x = & $take $body
+        if ($x.Text -match $unsafe) { $r.Warnings.Add('A step of the AI was removed, because it would weaken a security setting or remove evidence.'); continue }
+        $hasE = @($x.Refs | Where-Object { $_ -like 'E*' }).Count -gt 0
+        $t = & $clean $x.Text
+        $steps.Add([pscustomobject]@{ Text = $t; Refs = $x.Refs; Guess = -not $x.Refs.Count; ArticleOnly = ($x.Refs.Count -and -not $hasE); Generic = ($t -match $generic -and -not $hasE); Command = (Split-StepCommand $t) })
     }
-    $r.Steps = @($steps | Select-Object -First 5); $r.Structured = [bool]($r.Cause -or $r.Steps.Count)
-    if (-not $r.Structured) { $r.Text = & $clean $text; if ($r.Text -match $unsafe) { $r.Text = ''; $r.Warnings.Add('The answer was not shown, because it would weaken a security setting or remove evidence.') }; $r.Warnings.Add('The AI did not answer in the fixed structure, so the whole answer counts as a guess.'); $r.Certainty = 'low' }
-    elseif ($r.Steps.Count -and -not @($r.Steps | Where-Object { -not $_.Guess }).Count) { if ($r.Certainty -ne 'low') { $r.Warnings.Add('The AI named no evidence for its steps, so its certainty is set to low.') }; $r.Certainty = 'low' }
-    if (-not $r.Certainty) { $r.Certainty = 'low' }
+    $r.Steps = @($steps | Select-Object -First 5); $r.Structured = [bool]($r.Cause -or $r.Failure -or $r.Steps.Count)
+    if (-not $r.Structured) { $r.Text = & $clean $text; if ($r.Text -match $unsafe) { $r.Text = ''; $r.Warnings.Add('The answer was not shown, because it would weaken a security setting or remove evidence.') }; $r.Warnings.Add('The AI did not answer in the fixed structure, so the whole answer counts as a guess.') }
+
+    # Root cause or only the symptom? A cause that repeats the failure explains nothing.
+    if ($r.Cause) {
+        if ($r.Cause -match '(?i)\bnot (proven|known|clear|shown|certain)\b|\bunknown\b|\bcannot be (determined|found|said)\b|\bnot enough (facts|information|evidence)\b|\bno fact (shows|names)\b') { $r.CauseOpen = $true }
+        elseif ($failed -and (Test-AiSymptom $r.Cause @($r.Failure, $Verdict.Headline, $(if ($Verdict.Code) { "$($Verdict.Code.Title) $($Verdict.Code.Display)" })))) { $r.CauseIsSymptom = $true; $r.Warnings.Add('The cause of the AI only repeats the failure. The real cause is still open.') }
+    }
+    $causeE = @($r.CauseRefs | Where-Object { $_ -like 'E*' }).Count -gt 0
+    $stepE = @($r.Steps | Where-Object { @($_.Refs | Where-Object { $_ -like 'E*' }).Count }).Count -gt 0
+    if ($failed -and $r.Cause -and -not $r.CauseOpen -and -not $causeE -and @($r.CauseRefs).Count) { $r.Warnings.Add('The AI takes its cause only from an article. An article is context, not proof for this device.') }
+    if ($failed -and $r.Failure -and -not @($r.FailureRefs | Where-Object { $_ -like 'E*' }).Count) { $r.Warnings.Add('The AI names no log line of this device for the failure.') }
+    # A cause can name E facts and still take its explanation from an article: then most of its new words are only in the A facts.
+    if ($failed -and $r.Cause -and -not $r.CauseOpen -and -not $r.CauseIsSymptom -and $causeE -and @($r.CauseRefs | Where-Object { $_ -like 'A*' }).Count) {
+        $src = Get-AiFactText $Prompt
+        $known = "$($r.Failure) $($Verdict.Headline) $(if ($Verdict.Code) { "$($Verdict.Code.Title) $($Verdict.Code.Display)" })"
+        $from = Get-AiWordSource $r.Cause $known $src.E $src.A
+        if ($from.New -ge 3 -and $from.OnlyA -ge [math]::Ceiling($from.New * 0.6)) { $r.CauseFromArticle = $true; $r.Warnings.Add("The explanation in the cause comes from an article ($(@($r.CauseRefs | Where-Object { $_ -like 'A*' }) -join ', ')), not from a log of this device.") }
+    }
+
+    # Exit code 0 is not a successful installation: the detection rule decides.
+    foreach ($sent in ("$($r.Failure). $($r.Cause). $($r.Text). $(@($r.Steps | ForEach-Object { $_.Text }) -join '. ')" -split '(?<=[.;!?])\s+')) {
+        if ($failed -and $sent -match '(?i)\b(exit|return) ?code\b[^.;]{0,12}?\b0\b' -and $sent -match '(?i)\b(success|succeeded|successful(ly)?|installed|worked|was fine|without (an )?error)\b' -and $sent -notmatch "(?i)\b(not|no|never|but|however|although|only|wasn't|isn't|didn't)\b") { $r.Warnings.Add('The AI reads exit code 0 as a successful installation. Exit code 0 only means that the installer ended. The detection rule decides if the app is installed.'); break }
+    }
     # Does the AI contradict the logs? The logs win.
-    if ($Verdict -and $Verdict.Status -eq 'FAILED' -and "$($r.Cause) $($r.Text)" -match '(?i)\b(installed successfully|was successful|succeeded|no (problem|error) (was )?found)\b') { $r.Warnings.Add("The AI says it worked, but the logs show that it failed. The logs win.") }
-    if ($Verdict -and $Verdict.Status -eq 'FAILED' -and $r.Cause) {
+    if ($failed -and "$($r.Failure) $($r.Cause) $($r.Text)" -match '(?i)\b(installed successfully|was successful|succeeded|no (problem|error) (was )?found)\b' -and "$($r.Failure) $($r.Cause) $($r.Text)" -notmatch "(?i)\b(not|but|although|however)\b[^.]{0,40}\b(installed successfully|was successful|succeeded)\b") { $r.Warnings.Add("The AI says it worked, but the logs show that it failed. The logs win.") }
+    if ($failed -and $r.Cause -and -not $r.CauseOpen) {
         $words = @{ Download = '(?i)download|content|delivery optimi[sz]ation|hash|unzip|decrypt'; Detection = '(?i)detection'; Requirements = '(?i)requirement|applicab'; Installer = '(?i)installer|exit code|setup|msi|custom action|psadt|script' }
         $own = $words[$Verdict.Stage]
         if ($own -and $r.Cause -notmatch $own) {
@@ -247,16 +354,43 @@ function ConvertFrom-AiAnswer {
             if ($other.Count -eq 1) { $r.Warnings.Add("The AI blames the $($other[0].ToLowerInvariant()) step, but the logs show that the $($Verdict.Stage.ToLowerInvariant()) step failed. The logs win.") }
         }
     }
+
+    # Certainty by fixed rules: what the AI says is only the upper limit.
+    $max = 'high'; $why = ''
+    if (-not $r.Structured) { $max = 'low'; $why = 'it did not use the fixed form' }
+    elseif ($failed -and $r.CauseOpen) { $max = 'low'; $why = 'it says itself that the facts do not prove the cause' }
+    elseif ($failed -and $r.CauseIsSymptom) { $max = 'low'; $why = 'its cause only repeats the failure' }
+    elseif ($failed -and $r.Cause -and -not $causeE) {
+        if (@($r.CauseRefs).Count) { $max = 'low'; $why = 'its cause rests only on articles' }
+        elseif ($stepE) { $max = 'medium'; $why = 'its cause names no fact, only its steps do' }
+        else { $max = 'low'; $why = 'it names no fact of this device' }
+    }
+    elseif ($r.Steps.Count -and -not @($r.Steps | Where-Object { -not $_.Guess }).Count) { $max = 'low'; $why = 'it named no evidence for its steps' }
+    elseif ($failed -and $EvidenceLevel -and $EvidenceLevel -ne 'high') { $max = 'medium'; $why = 'no log of this attempt names the cause directly' }
+    $rank = @{ low = 0; medium = 1; high = 2 }
+    $given = if ($r.CertaintyGiven) { $r.CertaintyGiven } else { 'low' }
+    if ($rank[$given] -gt $rank[$max]) { $r.Certainty = $max; $r.LoweredWhy = $why; $r.Warnings.Add("The AI said its certainty is $given. The tool set it to $max, because $why.") } else { $r.Certainty = $given }
     return $r
+}
+
+function Get-AiArticle {
+    # The articles sent to the AI as A1, A2, A3, in the same order as New-AiFacts chose them.
+    param($Analysis)
+    return @(Get-ArticleReview $Analysis | Where-Object { $_.Fits -and ($_.Excerpt -or $_.Advice) } | Select-Object -First 3)
 }
 
 function Get-AiReview {
     # The AI opinion as shown in the tab: who answered, the checked answer, its certainty and what does not fit.
-    param($Analysis)
+    # EvidenceLevel is the certainty that the logs and articles give. The AI can never be more certain than its own facts allow.
+    param($Analysis, [string]$EvidenceLevel = '')
     $aiRev = $Analysis.Ai
     if (-not $aiRev) { return $null }
     $urls = @($Analysis.Web.Articles | Where-Object { $_ } | ForEach-Object { $_.Url })
-    $check = if ($aiRev.Used) { ConvertFrom-AiAnswer $aiRev.Answer $aiRev.Prompt $urls $Analysis.Verdict } else { $null }
+    $check = if ($aiRev.Used) { ConvertFrom-AiAnswer $aiRev.Answer $aiRev.Prompt $urls $Analysis.Verdict $EvidenceLevel } else { $null }
+    if ($check -and $check.Articles.Count) {
+        $sent = @(Get-AiArticle $Analysis)
+        foreach ($x in $check.Articles) { $i = [int]($x.Id.Substring(1)) - 1; if ($i -ge 0 -and $i -lt $sent.Count) { $x.Title = $sent[$i].Title; $x.Url = $sent[$i].Url } }
+    }
     [pscustomobject]@{ Used = [bool]$aiRev.Used; Engine = $aiRev.Engine; Model = $aiRev.Model; Cloud = [bool]$aiRev.Cloud; Problem = $aiRev.Problem; Prompt = $aiRev.Prompt; Check = $check }
 }
 
@@ -307,7 +441,8 @@ function Get-SolutionStep {
         else { & $add $f 'Log' $logRef }
     }
     foreach ($a in @($Articles | Where-Object { $_.Fits -and $_.Advice } | Select-Object -First 3)) { & $add $a.Advice $(if ($a.Tier -eq 'Microsoft') { 'Microsoft' } else { 'Blog' }) "$($a.Source): $(Limit-Line $a.Title 90)" $a.Url }
-    if ($AiReview -and $AiReview.Check) { foreach ($s in @($AiReview.Check.Steps | Where-Object { -not $_.Guess })) { & $add $s.Text 'AI' "Based on $($s.Refs -join ', ') of the facts sent to the AI" } }
+    # Only AI steps that a log line of this device supports. Guesses, general advice and steps from articles alone stay in the AI block.
+    if ($AiReview -and $AiReview.Check) { foreach ($s in @($AiReview.Check.Steps | Where-Object { -not $_.Guess -and -not $_.Generic -and -not $_.ArticleOnly })) { & $add $s.Text 'AI' "Based on $($s.Refs -join ', ') of the facts sent to the AI" } }
     # What did not help last time comes last.
     $no = @($Votes | Where-Object { $_.Result -eq 'not helped' } | ForEach-Object { $_.Steps }); $nk = @($no | ForEach-Object { $x = ("$_".ToLowerInvariant() -replace '[^a-z0-9]', ''); $x.Substring(0, [math]::Min(70, $x.Length)) })
     foreach ($s in $list) { $x = ($s.Text.ToLowerInvariant() -replace '[^a-z0-9]', ''); if ($nk -contains $x.Substring(0, [math]::Min(70, $x.Length)) -and $s.Kind -ne 'Database') { $s.Rank = 9; $s.Note = 'You said this did not help last time.' } }
@@ -320,8 +455,9 @@ function Get-SolutionCertainty {
     $an = $Analysis; $v = $an.Verdict
     if ($v.Status -ne 'FAILED') { return [pscustomobject]@{ Level = ''; Why = '' } }
     $msi = $an.PackageLogs | Where-Object { $_.InWindow -and $_.Kind -eq 'MSI log' -and $_.Code } | Select-Object -First 1
-    $block = $an.Events | Where-Object { $_.Block -and $_.Related } | Select-Object -First 1
-    $rule = $an.Rules | Where-Object { $_.Result -eq 'No match' -and $_.Hint } | Select-Object -First 1
+    $block = if ($v.From) { $an.Events | Where-Object { $_.Block -and $_.Related } | Select-Object -First 1 } else { $null }
+    # A rule that does not match after a failed installer is the expected result, not the cause. It counts only in the detection stage.
+    $rule = if ($v.Stage -eq 'Detection') { $an.Rules | Where-Object { $_.Result -eq 'No match' -and $_.Hint } | Select-Object -First 1 } else { $null }
     $psadt = $an.PackageLogs | Where-Object { $_.InWindow -and $_.PSObject.Properties['Detail'] -and $_.Detail -and $_.Kind -like 'PSADT*' } | Select-Object -First 1
     if (@($Votes | Where-Object { $_.Result -eq 'worked' }).Count) { return [pscustomobject]@{ Level = 'high'; Why = 'You confirmed this fix for the same error before.' } }
     if ($block) { return [pscustomobject]@{ Level = 'high'; Why = "$($block.Log) wrote that it blocked a file of this app." } }
@@ -352,9 +488,11 @@ function Get-Solution {
     # Everything for the tab "Logs & solution". Works without internet and without AI.
     param($Analysis)
     $an = $Analysis; $v = $an.Verdict
-    $articles = @(Get-ArticleReview $an); $aiRev = Get-AiReview $an; $votes = @(Get-SolutionVote $an)
+    $articles = @(Get-ArticleReview $an); $votes = @(Get-SolutionVote $an)
+    # The certainty comes from the logs and articles only, so it is known before the AI answer is checked against it.
+    $cert = Get-SolutionCertainty $an @() $articles $votes
+    $aiRev = Get-AiReview $an $cert.Level
     $steps = @(if ($v.Status -eq 'FAILED') { Get-SolutionStep $an $articles $aiRev $votes })
-    $cert = Get-SolutionCertainty $an $steps $articles $votes
     $warn = @(if ($v.Status -ne 'FAILED') { @($v.Why | Where-Object { $_ -match '^(?i)warning' }) + @($v.Fix | Where-Object { $_ }) })
     [pscustomobject]@{
         Status = $v.Status; Final = $v.Final; Cause = (Get-CauseText $an); Steps = $steps; Certainty = $cert.Level; CertaintyWhy = $cert.Why
@@ -415,6 +553,49 @@ function Get-NoAiText {
     return $(if ($Window) { 'No AI was asked. Click Ask AI, or set it up once: menu ... > AI help.' } else { 'No AI was asked. Set it up once: menu ... > AI help in the window, or C in the console version.' })
 }
 
+function Get-AiOpinionRow {
+    # The AI opinion as rows: the same for the tab, the HTML report, the text file and the console.
+    # Every row says what kind of support it has: a log line of this device, only an article, general advice or a guess.
+    param($Solution, [switch]$Window)
+    $s = $Solution; $aiRev = $s.Ai
+    $row = { param([string]$Text, [string]$Sub = '', [string]$Tone = '', [string]$Mark = '') [pscustomobject]@{ Text = $Text; Sub = $Sub; Tone = $Tone; Mark = $Mark } }
+    $ev = { param($refs) if (@($refs).Count) { "Evidence: $(@($refs) -join ', ')" } else { 'No fact named' } }
+    if (-not $aiRev) { & $row (Get-NoAiText $s -Window:$Window) '' 'Dim'; return }
+    if (-not $aiRev.Used) { & $row $aiRev.Problem '' 'Warn'; return }
+    $k = $aiRev.Check; $failed = $s.Status -eq 'FAILED'
+    $who = if ($aiRev.Cloud) { "$($aiRev.Engine), with your account" } else { "$($aiRev.Engine), model $($aiRev.Model), on this device" }
+    & $row "$who. Not verified." "Certainty: $($k.Certainty)$(if ($k.LoweredWhy) { ", the AI said $($k.CertaintyGiven)" } elseif ($k.CertaintyWhy) { ". $($k.CertaintyWhy)" })" 'Warn'
+    if ($k.Failure) { & $row $k.Failure "$(if ($failed) { 'What failed' } else { 'What the logs show' }), says the AI. $(& $ev $k.FailureRefs)" }
+    if ($k.Cause) {
+        $byLog = @($k.CauseRefs | Where-Object { $_ -like 'E*' }).Count -gt 0
+        $sub = if ($k.CauseOpen) { 'Cause: the AI says the facts do not prove it.' } elseif ($k.CauseIsSymptom) { 'Cause, says the AI. It only repeats the failure, so the real cause is still open.' } elseif ($k.CauseFromArticle) { "Cause, says the AI. $(& $ev $k.CauseRefs). The explanation comes from an article, not from a log of this device." } elseif (-not $byLog) { "Cause, says the AI. $(if (@($k.CauseRefs).Count) { 'Only an article supports it, not a log of this device.' } else { 'No fact named.' })" } else { "Cause, says the AI. $(& $ev $k.CauseRefs)" }
+        & $row $k.Cause $sub $(if ($k.CauseOpen -or $k.CauseIsSymptom -or -not $byLog) { 'Dim' } else { '' })
+    }
+    if ($k.Risk) { & $row $k.Risk "Risk for production, says the AI. $(& $ev $k.RiskRefs)" }
+    if ($k.NotCause) { & $row $k.NotCause "Not the cause, says the AI. $(& $ev $k.NotCauseRefs)" 'Dim' }
+    $n = 0
+    foreach ($x in $k.Steps) {
+        $n++
+        $sub = if ($x.Guess) { 'Guess: the AI named no evidence for this step' } elseif ($x.Generic) { 'General advice, not tied to this failure' } elseif ($x.ArticleOnly) { "Only an article supports this ($($x.Refs -join ', ')), not a log of this device" } else { & $ev $x.Refs }
+        & $row $x.Text $sub $(if ($x.Guess -or $x.Generic -or $x.ArticleOnly) { 'Dim' } else { '' }) "$n"
+        if ($x.Command) { & $row $x.Command '' 'Mono' ' ' }
+    }
+    if ($k.Test) { & $row $k.Test "Test suggested by the AI. $(& $ev $k.TestRefs)"; if ($k.TestCommand) { & $row $k.TestCommand '' 'Mono' ' ' } }
+    foreach ($x in $k.Articles) { & $row "$($x.Id)$(if ($x.Title) { ", $(Limit-Line $x.Title 80)" }): $($x.Why)" "The AI on this article: $(if ($x.Fits -eq $true) { 'fits' } elseif ($x.Fits -eq $false) { 'does not fit' } else { 'not clear' })" 'Dim' }
+    if ($k.Text) { & $row $k.Text 'Free text of the AI, a guess' 'Dim' }
+    if ($k.Missing) { & $row $k.Missing 'What is missing, says the AI' 'Dim' }
+    foreach ($x in $k.Warnings) { & $row $x '' 'Warn' }
+    # An invented link is named by its host only, so nobody copies it from here.
+    if ($k.Removed.Count) { & $row "Removed, because it was not in the facts: $((@($k.Removed | Select-Object -Unique | ForEach-Object { if ($_ -match '^link (https?://([^/\s]+)\S*)') { "a link to $($Matches[2])" } else { $_ } }) | Select-Object -Unique) -join ', ')" '' 'Dim' }
+}
+
+function Get-AiArticleNote {
+    # What the AI said about one article, for the list of articles.
+    param($Solution, [string]$Url)
+    if (-not $Url -or -not $Solution.Ai -or -not $Solution.Ai.Check) { return $null }
+    return @($Solution.Ai.Check.Articles | Where-Object { $_.Url -eq $Url })[0]
+}
+
 function Get-SolutionBlock {
     # The tab as blocks: solution, logs analysed, articles reviewed, AI opinion.
     param($Solution, [switch]$NoWeb)
@@ -454,24 +635,12 @@ function Get-SolutionBlock {
                 New-Line $a.Title -Url $a.Url -Sub "$($a.Tier): $($a.Source)$(if ($a.Date) { ", $($a.Date)" }). $(if ($a.Fits) { 'Fits' } else { 'Does not fit' }): $($a.FitWhy)"
                 if ($a.Excerpt) { New-Line $a.Excerpt -Tone 'Dim' }
                 if ($a.Advice -and $a.Fits) { New-Line "Recommends: $($a.Advice)" }
+                $an2 = Get-AiArticleNote $s $a.Url; if ($an2) { New-Line "The AI on this article: $($an2.Why)" -Tone 'Dim' }
             }
             if (-not $s.Articles.Count) { New-Line "$($w.Asked) sources searched for '$($w.Query)'. No article names this error." -Tone 'Dim' }
             if (@($w.NoAnswer).Count) { New-Line "No answer from: $(@($w.NoAnswer) -join ', ')" -Tone 'Dim' }
         })
-    $aiRev = $s.Ai
-    New-Block 'AI opinion' @(
-        if (-not $aiRev) { New-Line (Get-NoAiText $s -Window) -Tone 'Dim' }
-        elseif (-not $aiRev.Used) { New-Line $aiRev.Problem -Tone 'Warn' }
-        else {
-            $k = $aiRev.Check
-            New-Line "$(if ($aiRev.Cloud) { "$($aiRev.Engine), with your account" } else { "$($aiRev.Engine), model $($aiRev.Model), on this device" }). Not verified." -Tone 'Warn' -Sub "Certainty given by the AI: $($k.Certainty)$(if ($k.CertaintyWhy) { ". $($k.CertaintyWhy)" })"
-            if ($k.Cause) { New-Line $k.Cause -Sub 'Cause, in the words of the AI' }
-            $n = 0; foreach ($x in $k.Steps) { $n++; New-Line $x.Text -Mark "$n" -Tone $(if ($x.Guess) { 'Dim' } else { '' }) -Sub $(if ($x.Guess) { 'Guess: the AI named no evidence for this step' } else { "Evidence: $($x.Refs -join ', ')" }) }
-            if ($k.Text) { New-Line $k.Text -Tone 'Dim' -Sub 'Free text of the AI, a guess' }
-            if ($k.Missing) { New-Line $k.Missing -Tone 'Dim' -Sub 'What is missing, says the AI' }
-            foreach ($x in $k.Warnings) { New-Line $x -Tone 'Warn' }
-            if ($k.Removed.Count) { New-Line "Removed, because it was not in the facts: $(($k.Removed | Select-Object -Unique) -join ', ')" -Tone 'Dim' }
-        })
+    New-Block 'AI opinion' @(foreach ($x in @(Get-AiOpinionRow $s -Window)) { New-Line $x.Text -Sub $x.Sub -Tone $x.Tone -Mark $x.Mark })
     if ($s.Status -eq 'FAILED') { New-Block 'Did it help?' @(New-Line $(if ($s.CanVote) { 'Tell the tool if the solution worked. Confirmed fixes come first the next time.' } else { 'Rating needs the database and a real failed attempt.' }) -Tone 'Dim') }
 }
 
@@ -507,7 +676,7 @@ function Add-SolutionSection {
     if (-not $s.Web) { & $ap "<p class=`"dim`">$(& $e (Get-NoArticleText $s))</p>" }
     elseif (-not $s.Web.Online) { & $ap '<p class="t-Warn">No internet access, so no articles were searched.</p>' }
     else {
-        foreach ($a in $s.Articles) { & $ap "<p>$(& $link $a.Url $a.Title)<br><span class=`"dim`">$(& $e $a.Tier): $(& $e $a.Source)$(if ($a.Date) { ', ' + (& $e $a.Date) }). $(if ($a.Fits) { 'Fits' } else { 'Does not fit' }): $(& $e $a.FitWhy)</span>$(if ($a.Excerpt) { '<br>' + (& $e $a.Excerpt) })$(if ($a.Advice -and $a.Fits) { '<br><b>Recommends:</b> ' + (& $e $a.Advice) })</p>" }
+        foreach ($a in $s.Articles) { & $ap "<p>$(& $link $a.Url $a.Title)<br><span class=`"dim`">$(& $e $a.Tier): $(& $e $a.Source)$(if ($a.Date) { ', ' + (& $e $a.Date) }). $(if ($a.Fits) { 'Fits' } else { 'Does not fit' }): $(& $e $a.FitWhy)</span>$(if ($a.Excerpt) { '<br>' + (& $e $a.Excerpt) })$(if ($a.Advice -and $a.Fits) { '<br><b>Recommends:</b> ' + (& $e $a.Advice) })$(if ($n2 = Get-AiArticleNote $s $a.Url) { '<br><span class="dim">The AI on this article: ' + (& $e $n2.Why) + '</span>' })</p>" }
         if (-not $s.Articles.Count) { & $ap "<p class=`"dim`">$($s.Web.Asked) sources searched for '$(& $e $s.Web.Query)'. No article names this error.</p>" }
         if (@($s.Web.NoAnswer).Count) { & $ap "<p class=`"dim`">No answer from: $(& $e (@($s.Web.NoAnswer) -join ', '))</p>" }
     }
@@ -516,13 +685,14 @@ function Add-SolutionSection {
     if (-not $aiRev) { & $ap "<p class=`"dim`">$(& $e (Get-NoAiText $s))</p>" }
     elseif (-not $aiRev.Used) { & $ap "<p class=`"dim`">$(& $e $aiRev.Problem)</p>" }
     else {
-        $k = $aiRev.Check
-        & $ap "<p class=`"dim`">$(& $e (Get-AiSource ([pscustomobject]@{ Cloud = $aiRev.Cloud; Engine = $aiRev.Engine; Model = $aiRev.Model }))) Certainty given by the AI: $(& $e $k.Certainty).</p>"
-        if ($k.Cause) { & $ap "<p><b>Cause:</b> $(& $e $k.Cause)</p>" }
-        if ($k.Steps.Count) { & $ap '<ol>'; foreach ($x in $k.Steps) { & $ap "<li$(if ($x.Guess) { ' class="dim"' })>$(& $e $x.Text) <span class=`"dim`">($(if ($x.Guess) { 'guess, no evidence named' } else { 'evidence ' + ($x.Refs -join ', ') }))</span></li>" }; & $ap '</ol>' }
-        if ($k.Text) { & $ap "<pre>$(& $e $k.Text)</pre>" }
-        foreach ($x in $k.Warnings) { & $ap "<p class=`"t-Warn`">$(& $e $x)</p>" }
-        if ($k.Removed.Count) { & $ap "<p class=`"dim`">Removed, because it was not in the facts: $(& $e (($k.Removed | Select-Object -Unique) -join ', '))</p>" }
+        & $ap "<p class=`"dim`">$(& $e (Get-AiSource ([pscustomobject]@{ Cloud = $aiRev.Cloud; Engine = $aiRev.Engine; Model = $aiRev.Model })))</p>"
+        foreach ($x in @(Get-AiOpinionRow $s)) {
+            if ($x.Tone -eq 'Mono') { & $ap "<pre>$(& $e $x.Text)</pre>"; continue }
+            $cls = switch ($x.Tone) { 'Warn' { ' class="t-Warn"' } 'Dim' { ' class="dim"' } default { '' } }
+            $mk = if ($x.Mark -and $x.Mark.Trim()) { (& $e $x.Mark) + '. ' } else { '' }
+            $sb = if ($x.Sub) { '<br><span class="dim">' + (& $e $x.Sub) + '</span>' } else { '' }
+            & $ap ('<p' + $cls + '>' + $mk + (& $e $x.Text) + $sb + '</p>')
+        }
     }
     if ($aiRev -and $aiRev.Prompt) { & $ap "<details><summary>What was sent to the AI</summary><pre id=`"prompt`">$(& $e $aiRev.Prompt)</pre><button type=`"button`" onclick=`"var b=this;navigator.clipboard.writeText(document.getElementById('prompt').innerText).then(function(){b.textContent='Copied'})`">Copy</button></details>" }
     & $ap '</section>'
@@ -545,8 +715,7 @@ function Get-SolutionText {
     if (-not $s.Web) { $o.Add("- $(Get-NoArticleText $s)") } elseif (-not $s.Web.Online) { $o.Add('- No internet access.') }
     else { foreach ($a in $s.Articles) { $o.Add("- $($a.Title) [$($a.Tier): $($a.Source)] $($a.Url)"); $o.Add("  $(if ($a.Fits) { 'Fits' } else { 'Does not fit' }): $($a.FitWhy)$(if ($a.Advice -and $a.Fits) { " Recommends: $($a.Advice)" })") }; if (-not $s.Articles.Count) { $o.Add('- No article names this error.') } }
     $o.Add(''); $o.Add('AI opinion (not verified):')
-    if (-not $s.Ai) { $o.Add("- $(Get-NoAiText $s)") } elseif (-not $s.Ai.Used) { $o.Add("- $($s.Ai.Problem)") }
-    else { $k = $s.Ai.Check; $o.Add("- $($s.Ai.Engine) $($s.Ai.Model), certainty $($k.Certainty)"); if ($k.Cause) { $o.Add("  Cause: $($k.Cause)") }; foreach ($x in $k.Steps) { $o.Add("  - $($x.Text) $(if ($x.Guess) { '(guess)' } else { "(evidence $($x.Refs -join ', '))" })") }; if ($k.Text) { $o.Add("  $($k.Text)") }; foreach ($x in $k.Warnings) { $o.Add("  ! $x") } }
+    foreach ($x in @(Get-AiOpinionRow $s)) { $o.Add("$(if ($x.Tone -eq 'Mono') { '     ' } elseif ($x.Tone -eq 'Warn' -and -not $x.Mark) { '! ' } elseif ($x.Mark -and $x.Mark.Trim()) { "$($x.Mark). " } else { '- ' })$($x.Text)$(if ($x.Sub) { "  ($($x.Sub))" })") }
     return ($o -join "`r`n")
 }
 
@@ -570,41 +739,41 @@ function Write-Solution {
 # SIG # Begin signature block
 # MIIHIwYJKoZIhvcNAQcCoIIHFDCCBxACAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCAlLfjhiOXmn8uE
-# 2JucugxdGPGUgvnw8Qk9RvKGnUej86CCBBEwggQNMIICdaADAgECAgkAzciEtX5Q
-# eekwDQYJKoZIhvcNAQELBQAwKTEnMCUGA1UEAxMeSW50dW5lIEFwcCBXYXRjaCAo
-# c2VsZi1zaWduZWQpMB4XDTI2MTIxMTE4MTU1MFoXDTMxMTIxMjE4MTU1MFowKTEn
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCDjsf10kNRg/qOv
+# aJT0gJdDWletv/uOuawE1GJbbm85/6CCBBEwggQNMIICdaADAgECAgkA/cDR8bL0
+# YiAwDQYJKoZIhvcNAQELBQAwKTEnMCUGA1UEAxMeSW50dW5lIEFwcCBXYXRjaCAo
+# c2VsZi1zaWduZWQpMB4XDTI2MTIxMjA4Mjk1M1oXDTMxMTIxMzA4Mjk1M1owKTEn
 # MCUGA1UEAxMeSW50dW5lIEFwcCBXYXRjaCAoc2VsZi1zaWduZWQpMIIBojANBgkq
-# hkiG9w0BAQEFAAOCAY8AMIIBigKCAYEAqkgfRIbOam2IkDj3V8ZdS0dt8fFoJH88
-# 30ahNvgMrce0VeqyOnEXdZwo/yoQ27kF7xSeLhazevFXqGPHuFDs7nm4gw7IHwkP
-# tZQ/osBE8L6MKOpslqyE51+IZ98PIGQa9tXplS7foy1vrt1k3KBRPneWevpSOElK
-# ywHbMxFRKGnmbq9PkozAmDknBxREhuJlIsnBvUlNNZM0ne+ITL9jvgCkFWcygs2F
-# edate1QgIS2UICXyYdXmftZC1kB58ceSIEf2YbEMNDOUQcU6y2kDawPZUxJHDjfx
-# pUKw/5lIn5GDpOewMtL20BmDtJB1CTqfPUWQGpyg5p9sGIlE/44lQTTbyJZj81wy
-# QljqsNLBydtpAjonKSBd3u6yWuJx/kYJLgXiehSWs48wAtNKwZCzX4+ch0Q8XRR9
-# 79sxuqa7dYFtxDM8FqLg2Mm9y3a2+blhLTMG6vCRngkl1ncCT9JaVXc7x6j85D8n
-# Z3fHDqnpTM+GAhXL0+s+YdKc0jTaxZj1AgMBAAGjODA2MAwGA1UdEwEB/wQCMAAw
+# hkiG9w0BAQEFAAOCAY8AMIIBigKCAYEA27CJxI4me+XvaIJqj5+aFGaUipNFzkS2
+# cWe4TsjC8tCpDhZU49zFwjHspUSIJ3Qi78dhqzK45KLGCPh+5xOlVJbgBNFYIb6i
+# TInpCAJeCQm69aTVJnR8wuU898xETfqGYJQfCOf85fqJaGFn2OQYYhrviVEHMgh7
+# DcX+eKQDAsML7EfTAy/n3KdFWt6Tbes9n0UdWoahACpxjWuRi2voYbAx24MjBKV0
+# iG3pejQuD5pKeFsVfQ8Bx81NjNqftXv92a9Ru4iIwPfZ7QvXp9TdNwQQZBCIyp+8
+# Nvll47f9QcyNRWx18ixBEOVnnlM4P/cS+/BjhOKtNl/1NUC2M6jxCq7pLJRFpKRO
+# 85gCi0+UsqoCO7cN1tWPS69wcBrI/cBqQxq6WM/Jo1WF8DzmNpQtuELhavLLParC
+# bl2RFqFxbSY2D1ehieIdD02ak/t1uGsQz0yZigCM+uwHyM5TfLisVO4Z4BS4l+f2
+# 9bI+8FiJ/5cqV/UMuhykYbL0wN22CXqRAgMBAAGjODA2MAwGA1UdEwEB/wQCMAAw
 # DgYDVR0PAQH/BAQDAgeAMBYGA1UdJQEB/wQMMAoGCCsGAQUFBwMDMA0GCSqGSIb3
-# DQEBCwUAA4IBgQCiFOtE9+phlaEivnsVfOilFnW8lN5Dgx+50jRCrNW77s4+7qFZ
-# XEIYrvKgblkLstHMOttRLT1pTXY4pvPP8XEOwBnX5pQqrxXLD8S4hIVMDCKgq/1W
-# 67EUHiRrATyLn8kXq5lzeUYKqN5HIAa/12McxqccNbMY5DpoT0FSOV9bOL1RnXDx
-# 9GuGgNzeJAL//uRjVZxUFPoasBMYHNLX8ucaGekiAegKM9CUnfln3KiLz64p3vjG
-# 4CKbpjvLtMV9lPebQE42IcVXDcQaKnIoN3S9eiEkHdbqLMRYT16Y3dywF32DkwJP
-# tHyoUJ5LfJ6TXVdNZT4wvgttFQ9dhZTewithr8QqLNbjWTjxRB97W+zBJpAzY/Zz
-# O6MwfIOCmq1K3WnBg65/sj6zdt614vU0ur/Pom67w5tPFzgYJvEYNxVx91u0jzHH
-# HCWfw/nRJaSm9a6VSs70x5O6amih7zQ4nXO5Iojb0M+pfJGrGHfkWG6IDTl9e4P/
-# RZNJms3tr5A1bMYxggJoMIICZAIBATA2MCkxJzAlBgNVBAMTHkludHVuZSBBcHAg
-# V2F0Y2ggKHNlbGYtc2lnbmVkKQIJAM3IhLV+UHnpMA0GCWCGSAFlAwQCAQUAoIGE
+# DQEBCwUAA4IBgQDBSkVyY4XMKfWQ5aLfJv7iVI00nYunayfPeQ3nK5Dvwiv2Mpaq
+# XNAWNSZBLqknfl6hTs1FMu23XP6Nhi4QO2x0RchVNMlPIwyYYLDZGiikl5IPmBIo
+# e4s9/pNLeLP0X/Id3R8CsPCG9/Md6Q9L8tvwWX5OHeLsLWOwviMmXdU6NyRENxQy
+# pNrncBUeWaZxC+h2s7CGLUfl/otwx5ZpJv+0S96wDwDmIJ9Ck7CrfBvG/zw1Jjp/
+# eiDa7fAZfgUywi6lyo/30ZSpp5jitbnx6Vkq+fKdmbHif1JVCv8TFd1nzF/5vTso
+# Gtdd6N6GXzghAZFiUzM8Mqk4pQOQNQN1MEzSdAHOK/igNE411ILzyr1Bh4f51oNg
+# KIjYtIm5fm6Q5gNPBQJzu0wjcF5qaw26iHk3RqT1wVowwxD6rSnGcgTQxotEUerF
+# JQ5JQJIweHDjf0rfHJH87+09nLmGQFAnOnHAZJJ6XN8IwyheQiq8jGNFrc0SRm1T
+# xkDVdY2JzIV8gUYxggJoMIICZAIBATA2MCkxJzAlBgNVBAMTHkludHVuZSBBcHAg
+# V2F0Y2ggKHNlbGYtc2lnbmVkKQIJAP3A0fGy9GIgMA0GCWCGSAFlAwQCAQUAoIGE
 # MBgGCisGAQQBgjcCAQwxCjAIoAKAAKECgAAwGQYJKoZIhvcNAQkDMQwGCisGAQQB
 # gjcCAQQwHAYKKwYBBAGCNwIBCzEOMAwGCisGAQQBgjcCARUwLwYJKoZIhvcNAQkE
-# MSIEICzji3ziuPtfVJWnOZvk0cENIR/trYlziUgL2t1hoW/BMA0GCSqGSIb3DQEB
-# AQUABIIBgET8VHNn3IU0bgOGHOqVZUgZGycuGUFJGXXtBVseFgjqvUf08Yh3B7C0
-# qg/X3pBCNO+UPmiI6/I77tBeXZlqb0Ws1uQf31ExXwL+JM6zL+aXP301CAh5qfZI
-# 3MKshXSYmByFJ7MXChi7C8cbqnHehDKE2NgW2QOqNvjbagO4Bt2eZdTf2PHVRfEj
-# 8vnSSVTuPwy4YQGKA3unUlEyS0NJgIK0oVB/ws4vIf/5wSsDATdkXiG0cLxwdcbd
-# GFUx7DmlPlRDjjV4rBQuGt+VoIDdu75ZItNmJ4l8X/TRCcbw834j9w3mgHfulIlQ
-# 8GYBIqNn2cXiEdBccXIA2SHOCAwL6gSZ712yxAW9rCJc9T5E35WMS/obfUqT/9uF
-# ShmnMpXUbBmzdK/BUvQgirRVqqgZBWarBBNdOLUXLJTg7tf8X3EARG9rEcpVymzf
-# CI3YwnpxxYyJCMTrBd2ntpUT76EELfIM0EnpJlDUfLD5gOuRvubjr7KOmJ02oXRM
-# dI6YkTCXaA==
+# MSIEIAWoNCknTXdqGLSXl0YPSgL8owBiATX8ICZQqSdJc/SHMA0GCSqGSIb3DQEB
+# AQUABIIBgITUbceA7ofOk1FJDQw4l+3OIgEp/nIxVSUWKgHNNrjjzRKyKtHM8U1Y
+# V8OeSGj4yZyJuoBTG4wzoMO5ys3xWlkxsO4gK0CoRYHbhKZDuP84QnHq/80TmIjZ
+# 9MJmSPbzLaTH4tJwcw/4hw53iCe1upTWIcMh6GXpZeAEk5zdIUEiIhs+muJ3Qqha
+# MzZcJs14Dm8xTNsT/3NnhXMFspimvVrV8z87BNz1TtxOS3S5+itlM3RKEoGuOu+E
+# KnNx89zvhBBJUolzoawYqh9PDxkKW9jIx0HcA9JNRdG53afSQLJ3lExu2bQyP0NV
+# i3xC5zziA33+ombI+RyFa6fkLaAwxicQVUqB6QGJ5yOXOSZoS/msQGUNguVKwLg7
+# 0xEDXhK2V7wda/6HF/thC/B/N/1kgR47gnV2woVXlVpGngVB9qxW9LI8wKUibJY5
+# 9BdYCBU20eL6MUqN709jvr67ii0zdfkTIW8St6fdObEq0VyRTNFC4mpL4hh/FPtm
+# V/3gUK0g6A==
 # SIG # End signature block

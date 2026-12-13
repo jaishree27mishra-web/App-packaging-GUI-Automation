@@ -219,7 +219,7 @@ The tab right of **Changes**. It works without internet and without AI. For a fa
 | Decisive lines | The lines that decide the result, in the order they happened, with file and line number. The first real error is marked |
 | Not analysed | Logs that were missing or not readable, and why. "Not checked" is never shown as "nothing found" |
 | Articles reviewed | Title, link, source, date, the sentence that fits, what it recommends, and if it fits this case and why. An article does not count only because the number appears in it |
-| AI opinion | Which AI and model, its answer and certainty, always "not verified". The tool checks the answer: links, error codes and file names that were not in the facts are removed, steps without evidence are marked as a guess, unsafe steps (for example turning off security software) are removed. Logs win over Microsoft, Microsoft over blogs, blogs over AI |
+| AI opinion | Which AI and model, its answer and certainty, always "not verified". See [How the AI is asked and checked](#how-the-ai-is-asked-and-checked). Logs win over Microsoft, Microsoft over blogs, blogs over AI |
 | Did it help? | **It worked** and **Did not help** are saved in the database. A fix that worked comes first next time |
 
 - **What is sent to the AI** shows the exact text with masked names. An AI answer is never run.
@@ -228,6 +228,27 @@ The tab right of **Changes**. It works without internet and without AI. For a fa
 - Installer types: PSAppDeployToolkit 3 and 4 (phase, command, exit code, the lines before the first error, logs in subfolders), MSI (the action that failed, the custom action and its message), Inno Setup, NSIS, InstallShield, WiX Burn, MSIX/AppX, Store and WinGet. The type comes from the installer log, else from the install command. Each type has its log places, exit codes and silent switches, with the source.
 - Detection scripts are summed up in plain words. The result comes from what Intune logged. The script is never run.
 - Without an error code the article search uses the words of the error line and the installer type. Names of the device, the user and the company, paths and IDs are removed. The app name is only sent with `-IncludeAppName`.
+
+### How the AI is asked and checked
+
+The AI gets numbered facts. **E** facts come from this device, **A** facts from articles about other devices. Then it gets six rules:
+
+1. E facts win. An article only explains an E fact, it is never the proof.
+2. The exit code of the installer and the detection result of Intune are two different things. Exit code 0 only means that the installer ended. The app is installed only when the detection rule finds it. The facts show the whole chain: exit code, what the return codes make of it, and the detection after it.
+3. **FAILURE** (what the logs prove) and **CAUSE** (why it happened) are two answers. If the facts do not show why, the AI must say so.
+4. Every step must fix or test the cause. No general advice such as restart or reinstall, unless a fact asks for it.
+5. Fixed rules for the certainty: high only when a log line names the cause, medium when a log shows the failure and an article or the known error meaning supports the cause, low otherwise.
+6. No invented codes, file names or links, and never turning off security software.
+
+The AI also answers what is **not the cause**, one **test** that proves or disproves the cause, and for each article whether it **fits** this case. For an app that worked it is asked for risks for production, not for a fix.
+
+The tool then checks the answer itself:
+
+- A cause that only repeats the failure, a cause taken only from an article, and exit code 0 read as "installed" get a warning.
+- The certainty of the AI is only the upper limit. The tool lowers it by the rules above and says why. It never raises it.
+- Steps without a log line of this device are marked as a guess, as general advice or as "only an article supports this". Only steps with a log line can move into the solution.
+- Invented links, codes and file names are removed. An invented link is named by its host only.
+- What the AI says about an article is shown next to that article.
 
 ## Package check
 
