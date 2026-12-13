@@ -3,7 +3,7 @@
 # All names are invented (Contoso, Fabrikam, Litware, Northwind, Tailspin, Woodgrove).
 
 BeforeAll {
-    . (Join-Path $PSScriptRoot '..\Watch-IntuneApp.ps1') -NoWeb -Ai Off
+    . (Join-Path $PSScriptRoot '..\app\Watch-IntuneApp.ps1') -NoWeb -Ai Off
     . (Join-Path $PSScriptRoot 'Fixtures.ps1')
     function Get-CopilotFolder { Join-Path $TestDrive 'copilot-profile' }
     function Get-LocalAiFile { Join-Path $TestDrive 'ai-profile\localai.json' }
@@ -55,13 +55,13 @@ Describe 'Logs and solution' {
         $h | Should -Match 'Logs &amp; solution'; $h | Should -Match 'Package check'; $h | Should -Match 'Jaishree'; $h | Should -Match 'Decisive lines'
         $t = "$(Get-SolutionText (Get-Solution $an))"; $t | Should -Match 'LOGS AND SOLUTION'; $t | Should -Match 'Decisive lines'
     }
-    It 'reads the MSI log: failed action, custom action and message, and ranks it high' {
+    It 'reads the MSI log: failed action, custom action and message, and ranks it medium (1722: the reason is inside the custom action)' {
         $p = New-FakePolicy; $p.InstallCommandLine = 'msiexec /i "ContosoReader.msi" /qn /l*v "C:\ProgramData\Microsoft\IntuneManagementExtension\Logs\Contoso_Reader.log"'
         $msi = "=== Verbose logging started: 12/10/2026 10:00:30 ===`r`nMSI (s) (44:08) [10:00:40:000]: Invoking remote custom action. Entrypoint: CheckLicense`r`nCustomAction CA_CheckLicense returned actual error code 1603 (note this may not be 100% accurate if translation happened inside sandbox)`r`nMSI (s) (44:08) [10:00:41:000]: Product: Contoso Reader -- Error 1722. There is a problem with this Windows Installer package. A program run as part of the setup did not finish as expected.`r`nError 1722. There is a problem with this Windows Installer package. A program run as part of the setup did not finish as expected.`r`nAction ended 10:00:41: InstallFinalize. Return value 3.`r`nMainEngineThread is returning 1603"
         $an = Get-Case $Fail1603 $p @{ 'Contoso_Reader.log' = $msi } -Unicode
         $pl = @($an.PackageLogs)[0]; $pl.Kind | Should -Be 'MSI log'; $pl.Action | Should -Be 'InstallFinalize'; $pl.CustomAction | Should -Be 'CA_CheckLicense returned 1603'; $pl.Code | Should -Be 1722
         "$($an.Verdict.Why)" | Should -Match 'CA_CheckLicense'
-        $sol = Get-Solution $an; $sol.Certainty | Should -Be 'high'; @($sol.Steps.Text) | Should -Not -Contain 'No MSI log? Add /l*v "C:\ProgramData\Microsoft\IntuneManagementExtension\Logs\MyApp.log" to the install command.'
+        $sol = Get-Solution $an; $sol.Certainty | Should -Be 'medium'; @($sol.Steps.Text) | Should -Not -Contain 'No MSI log? Add /l*v "C:\ProgramData\Microsoft\IntuneManagementExtension\Logs\MyApp.log" to the install command.'
         ($sol.Logs | Where-Object { $_.Name -eq 'Contoso_Reader.log' }) | Should -Not -BeNullOrEmpty
     }
     It 'reads a PSADT log in a subfolder of the installer logs and masks the key in the command' {
@@ -370,7 +370,7 @@ Describe 'Test record and ratings' {
         $f = New-TestDb
         Invoke-Db { param($sql) & $sql 'DROP TABLE Vote'; & $sql 'DROP TABLE TestRun'; & $sql "UPDATE Info SET Value = '1' WHERE Name = 'SchemaVersion'"; & $sql "INSERT INTO App VALUES ('k1', 'Contoso Reader 1.0', '2026-11-01 10:00:00', '2026-11-01 10:00:00', 1, 0)" } | Out-Null
         $r = Initialize-Database $f @(); $r.Ok | Should -BeTrue; $r.Created | Should -BeFalse
-        @(Invoke-Db { param($sql) & $sql "SELECT Value FROM Info WHERE Name = 'SchemaVersion'" })[0].Value | Should -Be '2'
+        @(Invoke-Db { param($sql) & $sql "SELECT Value FROM Info WHERE Name = 'SchemaVersion'" })[0].Value | Should -Be '3'
         @(Invoke-Db { param($sql) & $sql 'SELECT Name FROM App' })[0].Name | Should -Be 'Contoso Reader 1.0'
         $t = @(Invoke-Db { param($sql) & $sql "SELECT name FROM sqlite_master WHERE type = 'table'" }).name; $t | Should -Contain 'Vote'; $t | Should -Contain 'TestRun'
     }
@@ -387,7 +387,7 @@ Describe 'Test record and ratings' {
     It 'puts a fix that worked first next time' {
         [void](New-TestDb); $an = Get-Case $Fail1603; $sol = Get-Solution $an; $sol.CanVote | Should -BeTrue
         Save-SolutionVote $an $sol 'worked' | Should -Match '^Saved'
-        $again = Get-Solution $an; $again.Steps[0].Kind | Should -Be 'Database'; $again.Certainty | Should -Be 'high'; @($again.Votes).Count | Should -Be 1
+        $again = Get-Solution $an; $again.Steps[0].Kind | Should -Be 'Database'; $again.Certainty | Should -Be 'medium' -Because 'a plain 1603 is not specific, so a vote is no proof'; @($again.Votes).Count | Should -Be 1
         Save-SolutionVote $an $again 'not helped' | Should -Match '^Saved'
     }
 }
@@ -425,48 +425,48 @@ Describe 'Fewer mistakes' {
         $r.Part | Should -Be 'Intune logs', 'Administrator', 'Event logs', 'Internet', 'AI', 'Database', 'Signature', 'Tool errors'
         ($r | Where-Object Part -eq 'Intune logs').State | Should -Be 'Bad'; ($r | Where-Object Part -eq 'Internet').Text | Should -Match 'Not tested'
         ($r | Where-Object Part -eq 'Signature').State | Should -Be 'Bad'; ($r | Where-Object Part -eq 'Signature').Text | Should -Match 'x\.ps1'
-        ($r | Where-Object Part -eq 'AI').Todo | Should -Match 'AI help'; { Write-SelfCheck $r 6>$null } | Should -Not -Throw
-        (Get-Command (Join-Path $PSScriptRoot '..\Watch-IntuneApp.ps1')).Parameters.ContainsKey('SelfCheck') | Should -BeTrue
+        ($r | Where-Object Part -eq 'AI').Todo | Should -Match 'AI settings'; { Write-SelfCheck $r 6>$null } | Should -Not -Throw
+        (Get-Command (Join-Path $PSScriptRoot '..\app\Watch-IntuneApp.ps1')).Parameters.ContainsKey('SelfCheck') | Should -BeTrue
     }
 }
 # SIG # Begin signature block
 # MIIHIwYJKoZIhvcNAQcCoIIHFDCCBxACAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCAYNTX/IkRKwrMZ
-# 4WgdMYBlvgy/HYLE9W+hPdOn28cQvKCCBBEwggQNMIICdaADAgECAgkA/cDR8bL0
-# YiAwDQYJKoZIhvcNAQELBQAwKTEnMCUGA1UEAxMeSW50dW5lIEFwcCBXYXRjaCAo
-# c2VsZi1zaWduZWQpMB4XDTI2MTIxMjA4Mjk1M1oXDTMxMTIxMzA4Mjk1M1owKTEn
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCDHOBnLILmLx1Pp
+# 2KC8TROGBaHZOT88vTbTATfWlKLWHqCCBBEwggQNMIICdaADAgECAgkAmzJrHcCZ
+# FtEwDQYJKoZIhvcNAQELBQAwKTEnMCUGA1UEAxMeSW50dW5lIEFwcCBXYXRjaCAo
+# c2VsZi1zaWduZWQpMB4XDTI2MTIxMjE1MTQxNFoXDTMxMTIxMzE1MTQxNFowKTEn
 # MCUGA1UEAxMeSW50dW5lIEFwcCBXYXRjaCAoc2VsZi1zaWduZWQpMIIBojANBgkq
-# hkiG9w0BAQEFAAOCAY8AMIIBigKCAYEA27CJxI4me+XvaIJqj5+aFGaUipNFzkS2
-# cWe4TsjC8tCpDhZU49zFwjHspUSIJ3Qi78dhqzK45KLGCPh+5xOlVJbgBNFYIb6i
-# TInpCAJeCQm69aTVJnR8wuU898xETfqGYJQfCOf85fqJaGFn2OQYYhrviVEHMgh7
-# DcX+eKQDAsML7EfTAy/n3KdFWt6Tbes9n0UdWoahACpxjWuRi2voYbAx24MjBKV0
-# iG3pejQuD5pKeFsVfQ8Bx81NjNqftXv92a9Ru4iIwPfZ7QvXp9TdNwQQZBCIyp+8
-# Nvll47f9QcyNRWx18ixBEOVnnlM4P/cS+/BjhOKtNl/1NUC2M6jxCq7pLJRFpKRO
-# 85gCi0+UsqoCO7cN1tWPS69wcBrI/cBqQxq6WM/Jo1WF8DzmNpQtuELhavLLParC
-# bl2RFqFxbSY2D1ehieIdD02ak/t1uGsQz0yZigCM+uwHyM5TfLisVO4Z4BS4l+f2
-# 9bI+8FiJ/5cqV/UMuhykYbL0wN22CXqRAgMBAAGjODA2MAwGA1UdEwEB/wQCMAAw
+# hkiG9w0BAQEFAAOCAY8AMIIBigKCAYEAugW5Y3s6W80hkG7Zwmcsmr2mhUzqP8b1
+# 0u4M1kS6JMVj7Tc/8pz0ydU5T+v5dxBtMgNb9jNGyeV3Gcs1/mCz0rFV+h7KsWgS
+# gUwRr9/NwdO4qdTn7RD5aRY4DilS57y3TzlErAyueGalSpnzATC/NcGbTcM7WYJB
+# q/QjwxE6pxd1RqInnq1R0ArdxMkBQUXsl4Ljqn8fwZBSroDA1w5//47k9nEVvYor
+# QVQUG0fOAHJURt8RGKIAOIIn+tAj5CUZ7OBb9ohV2mdjQEjnlSozLlVI8zdVJup7
+# p5kDx9Mz641CmYCE4KaXYA7ISu1BElkp1i0Rk1FIzBB5OKQoqhlYL/lSxreIk849
+# qIRvDg/vH3DftUNU3Owu62Nw2RnjV0BT9fFxnKJiPnke92qehox7O0uM6D6Auv6T
+# qq1gc/IhfZGSxJ4K9c4ji8FP0O8toWTKnFMdH12d61k50TCzfZWwOIOcAqsgsNCU
+# CQtpX5MDU/fq+OfDIblzG6Q/HEsNJZ0NAgMBAAGjODA2MAwGA1UdEwEB/wQCMAAw
 # DgYDVR0PAQH/BAQDAgeAMBYGA1UdJQEB/wQMMAoGCCsGAQUFBwMDMA0GCSqGSIb3
-# DQEBCwUAA4IBgQDBSkVyY4XMKfWQ5aLfJv7iVI00nYunayfPeQ3nK5Dvwiv2Mpaq
-# XNAWNSZBLqknfl6hTs1FMu23XP6Nhi4QO2x0RchVNMlPIwyYYLDZGiikl5IPmBIo
-# e4s9/pNLeLP0X/Id3R8CsPCG9/Md6Q9L8tvwWX5OHeLsLWOwviMmXdU6NyRENxQy
-# pNrncBUeWaZxC+h2s7CGLUfl/otwx5ZpJv+0S96wDwDmIJ9Ck7CrfBvG/zw1Jjp/
-# eiDa7fAZfgUywi6lyo/30ZSpp5jitbnx6Vkq+fKdmbHif1JVCv8TFd1nzF/5vTso
-# Gtdd6N6GXzghAZFiUzM8Mqk4pQOQNQN1MEzSdAHOK/igNE411ILzyr1Bh4f51oNg
-# KIjYtIm5fm6Q5gNPBQJzu0wjcF5qaw26iHk3RqT1wVowwxD6rSnGcgTQxotEUerF
-# JQ5JQJIweHDjf0rfHJH87+09nLmGQFAnOnHAZJJ6XN8IwyheQiq8jGNFrc0SRm1T
-# xkDVdY2JzIV8gUYxggJoMIICZAIBATA2MCkxJzAlBgNVBAMTHkludHVuZSBBcHAg
-# V2F0Y2ggKHNlbGYtc2lnbmVkKQIJAP3A0fGy9GIgMA0GCWCGSAFlAwQCAQUAoIGE
+# DQEBCwUAA4IBgQAclGEJN3F7keLeT7USip7qMGXAby7ZqPqIRLyJHUYKdtqPMvIv
+# ijfCO1sGQhKRLRuAm6Exs0z/ZXcvVG9YKlitj344lFsw1Rj8ShizpVlCvZqmJTyy
+# 0nhr0WdugNSaabydWLMnXLdg6Bc43UYBq+JR+lIC1EZk1AG9lA4KHKrk38nu1kao
+# SN+8pzC/yrGcCSGNb5zVuCSV5jb/epdD9A+8XKiKkAua+DHbT7hKW7JnRTyiK9Tg
+# kZfx6KlWkzJI+9IRv0FAGbSax+y8Zsi3/Y20W4G5vlnCmtromsfdnYQAz3VkgrAq
+# bFX8vJp44XcRMvMInwIFNgl0c/x6tPXoYC48l9KDPWbAixNhEHVjchpHvJViODeq
+# y5du54JmHHoZN6r5sd2/n4tCO0TpKRgZ4p39ZwMHlSgfeNyCo+PCa1hLQApwg7jS
+# YT3yqk8OcDaGJblcBEAYhyYw0Kma9shCV6fHt2miaZGMx8pEENXzsPO5Ztp5cPCY
+# X0RSoH5+dde7LZcxggJoMIICZAIBATA2MCkxJzAlBgNVBAMTHkludHVuZSBBcHAg
+# V2F0Y2ggKHNlbGYtc2lnbmVkKQIJAJsyax3AmRbRMA0GCWCGSAFlAwQCAQUAoIGE
 # MBgGCisGAQQBgjcCAQwxCjAIoAKAAKECgAAwGQYJKoZIhvcNAQkDMQwGCisGAQQB
 # gjcCAQQwHAYKKwYBBAGCNwIBCzEOMAwGCisGAQQBgjcCARUwLwYJKoZIhvcNAQkE
-# MSIEICqnEtXlVJ4UaKMlnJh/mL0foK3yJ+tbqi5pfcylJyKQMA0GCSqGSIb3DQEB
-# AQUABIIBgGhqG6v+iQCltdryexfA52ZxmzroyfW2zMSkF5ISRbK7sxaZO9SZ2GoL
-# IxWfrWS6/ft7lQHC/rhILX/ecjSbGjzUCGSQ9/xm5iwMNQDClLOleQOH/51tz44o
-# T4uIG/qPWNJmIZbNSDV5Y2H69A1ktaYAWFg2VtiyFPho4P6kRXmhwN7jAgKHdLwP
-# QBS9OQEXihp3UCV3dz7/DN9UXjSgSO6pJm8q5KScCqRN82hNuYDBfBNyD+4hOyjS
-# +k66+vrWga/5mbWceED1K+GYbK2FD4ZOiZ9TL2yB43eaO4Ckz3rbpGTRRXhyht1a
-# gKJkThgJ2zJ1+BX31CgNC5yQqGqj2jIfHGR2xSgLAaL7yMFEG44FEI4E1i+1vgcU
-# oFwabT9DntOvsOU1lc7LHDvxPjI++QjK94yAtlusIoYxpil972k/FYcFHRNuedd7
-# dDM3Q7MpPVuHpa2EbXU2b3MpuINr08Q3XiNfocbUoqrgFsmw4y1A4dn3M8IMEqRc
-# AiHNUTH0rQ==
+# MSIEIHXINwzZ68N4au64AsKfEdsjlAxegEY43SCtZSAjSJ9PMA0GCSqGSIb3DQEB
+# AQUABIIBgF8KMG9CsUUWcuSUEeplR503eRNPsBIHeENlAAPbgztijPBL/pxzwRcO
+# l0iBoOarQT0hLrLF4PJJ9c4WIwaFDP9XEzCkBFNgK85mtQ33mGNTbuw261fQh5q6
+# qjUYm6mhZTZgSxu2kUQfIHd9K3c49jH3o6FngCnRXMbBo2y4h756FzNCIeh9sG0x
+# iWTcSz0td6nmmLgBjCAmKXPi4GsE7QqziIIZSLvqisa8dCaWaxwL+F8oI4Uqz+k9
+# HieeE27k8j5oR/pxSzLIBl0xgeT80Jr4YHxJWFvRKow9YXX6+OsE6E2vD7ciqZ/L
+# 0lb0wY7gCmokWvIa1S7eJEn8FIEdysdkJNzXUw2NjmkJQdCmiGeMNvKcp/ulJsYK
+# +Q2Zr+946EzoWRrbEo0USB/jfrGnb0zS2BPgZmdOev3e/XHNj1p8Pxi0udaFq+2b
+# 6gurvlFC8REFpOAQ1syzf5OBusbi19ErPpn48cIIXOscUKJCjHw3kHcweD5Ge/0J
+# jPHWT9PHDw==
 # SIG # End signature block

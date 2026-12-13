@@ -2,7 +2,7 @@
 # Run: Invoke-Pester .\tests     (Pester 5 or newer)
 
 BeforeAll {
-    . (Join-Path $PSScriptRoot '..\Watch-IntuneApp.ps1') -NoWeb -Ai Off
+    . (Join-Path $PSScriptRoot '..\app\Watch-IntuneApp.ps1') -NoWeb -Ai Off
     . (Join-Path $PSScriptRoot 'Fixtures.ps1')
     # The tests never touch the Copilot settings of the user.
     function Get-CopilotFolder { Join-Path $TestDrive 'copilot-profile' }
@@ -176,7 +176,7 @@ Describe 'Graphical window' {
         $opt = @{ LogPath = "$d\logs"; LookbackDays = 30; PollSeconds = 2; Ai = 'Off'; NoWeb = $true; DatabasePath = "$d\t.db"; ReportPath = "$d\rep"; LogFolder = "$d\desk"; NoChanges = $true }
         # The same type as $PSBoundParameters of the real start.
         $real = New-Object 'Collections.Generic.Dictionary[string,object]'; foreach ($k in $opt.Keys) { $real[$k] = $opt[$k] }
-        New-ToolWindow (Join-Path $PSScriptRoot '..\Watch-IntuneApp.ps1') $real ''; $u = $script:Ui; $win = $u.Window
+        New-ToolWindow (Join-Path $PSScriptRoot '..\app\Watch-IntuneApp.ps1') $real ''; $u = $script:Ui; $win = $u.Window
         $win.WindowStartupLocation = 'Manual'; $win.Left = -6000; $win.ShowInTaskbar = $false; $win.ShowActivated = $false
         $wait = { param($until) $end = (Get-Date).AddSeconds(60); while ((Get-Date) -lt $end) { $win.Dispatcher.Invoke([action] {}, [Windows.Threading.DispatcherPriority]::Background); if (& $until) { return $true }; Start-Sleep -Milliseconds 20 }; return $false }
         try {
@@ -190,7 +190,8 @@ Describe 'Graphical window' {
             Mock Open-Outside { $script:Opened = $Target }; $u.Logs.RaiseEvent((New-Object Windows.RoutedEventArgs ([Windows.Controls.Primitives.ButtonBase]::ClickEvent))); $u.Logs.IsEnabled | Should -BeFalse -Because 'a second click must not start it twice'
             & $wait { $u.Logs.IsEnabled } | Should -BeTrue; $script:Opened | Should -BeLike "$d\desk\Contoso_Reader_1.0_logs_*"; Test-Path "$script:Opened\Report.html" | Should -BeTrue; Test-Path "$script:Opened\Intune logs\AppWorkload.log" | Should -BeTrue; Get-Content -LiteralPath "$script:Opened\Logs and solution.txt" -Raw | Should -Match 'LOGS AND SOLUTION'
             $u.TabStory.IsChecked = $true; @($u.Body.ItemsSource)[0].Lines[0].Text | Should -Match '1603'
-            $u.TabSolution.Content | Should -Be 'Logs & solution'; $u.Tabs.Children.IndexOf($u.TabSolution) | Should -Be ($u.Tabs.Children.IndexOf($u.TabChanges) + 1) -Because 'the tab is right of Changes'
+            $u.TabCommands.Content | Should -Be 'Commands'; $u.Tabs.Children.IndexOf($u.TabCommands) | Should -Be ($u.Tabs.Children.IndexOf($u.TabChanges) + 1) -Because 'the new tab is right of Changes'
+            $u.TabSolution.Content | Should -Be 'Logs & solution'; $u.Tabs.Children.IndexOf($u.TabSolution) | Should -Be ($u.Tabs.Children.IndexOf($u.TabCommands) + 1) -Because 'the tab is right of Commands'
             $u.TabSolution.IsChecked = $true; & $wait { @($u.Body.ItemsSource).Title -contains 'Logs analysed' } | Should -BeTrue
             @($u.Body.ItemsSource).Title | Should -Contain 'Solution'; $u.SolutionBar.Visibility | Should -Be 'Visible'; $u.Sent.Visibility | Should -Be 'Visible'; $u.Worked.Visibility | Should -Be 'Visible'
             Send-Job 'SelfCheck' ''; & $wait { $u.AppName.Text -eq 'Self-check' } | Should -BeTrue; @($u.Body.ItemsSource)[0].Lines.Count | Should -Be 8
@@ -553,7 +554,7 @@ Describe 'Local AI with Foundry Local 0.14 (lists as JSON, the old addresses are
         $script:cache += New-Variant $CpuId 'Cpu'; $script:LocalAiChecked = @{}; $script:posted = @(); (Find-LocalAi '' '').Model | Should -Be $CpuId; $posted | Should -Not -Contain $GpuId
         "$($ran -join ';')" | Should -Match "model load $([regex]::Escape($CpuId))"
     }
-    It 'says the real reason when only the unreadable version is there' { $x = Find-LocalAi '' ''; $x | Should -BeNullOrEmpty; $p = (Invoke-LocalQuestion $x 'x').Problem; $p | Should -Match 'unreadable text'; $p | Should -Match 'AI help'; $p | Should -Not -Match 'No local AI model' }
+    It 'says the real reason when only the unreadable version is there' { $x = Find-LocalAi '' ''; $x | Should -BeNullOrEmpty; $p = (Invoke-LocalQuestion $x 'x').Problem; $p | Should -Match 'unreadable text'; $p | Should -Match 'AI settings'; $p | Should -Not -Match 'No local AI model' }
     It 'does not call a slow model unreadable' { $script:says[$GpuId] = 'SLOW'; (Invoke-LocalQuestion (Find-LocalAi '' '') 'x').Problem | Should -Match 'did not answer the short test'; $script:says[$GpuId] = 'READY'; (Find-LocalAi '' '').Model | Should -Be $GpuId }
     It 'tests a model only once in a window' { $script:says[$GpuId] = 'READY'; [void](Find-LocalAi '' ''); [void](Find-LocalAi '' ''); $posted.Count | Should -Be 1 }
     It 'accepts a model that thinks first' { $script:says[$GpuId] = '<think> Okay, the user'; (Find-LocalAi '' '').Model | Should -Be $GpuId }
@@ -684,7 +685,7 @@ Describe 'Start question and two windows' {
 
 Describe 'Setup and signatures' {
     BeforeAll {
-        $root = Split-Path $PSScriptRoot; . (Join-Path $root 'Setup-IntuneAppWatch.ps1')
+        $root = Split-Path $PSScriptRoot; . (Join-Path $root 'app\Setup-IntuneAppWatch.ps1')
         $script:sd = Join-Path $TestDrive 'signed'; [void](New-Item -ItemType Directory "$sd\lib" -Force)
         [IO.File]::WriteAllText("$sd\a.ps1", "'a'`r`n"); [IO.File]::WriteAllText("$sd\lib\b.ps1", "'b'`r`n")
         $script:keys = { @(Get-ChildItem "$env:APPDATA\Microsoft\Crypto" -Recurse -File -Force -ErrorAction SilentlyContinue).Count }
@@ -1100,41 +1101,41 @@ Describe 'Suspected file' {
 # SIG # Begin signature block
 # MIIHIwYJKoZIhvcNAQcCoIIHFDCCBxACAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCCVjC2usvKipnnN
-# yA/LxjLb/XN+NMD1FNsQEUH1wW1WeaCCBBEwggQNMIICdaADAgECAgkA/cDR8bL0
-# YiAwDQYJKoZIhvcNAQELBQAwKTEnMCUGA1UEAxMeSW50dW5lIEFwcCBXYXRjaCAo
-# c2VsZi1zaWduZWQpMB4XDTI2MTIxMjA4Mjk1M1oXDTMxMTIxMzA4Mjk1M1owKTEn
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCDbgKU77sLlbCxu
+# +itZn3zs2JcpWAuc5EVUevAfoBaBaaCCBBEwggQNMIICdaADAgECAgkAmzJrHcCZ
+# FtEwDQYJKoZIhvcNAQELBQAwKTEnMCUGA1UEAxMeSW50dW5lIEFwcCBXYXRjaCAo
+# c2VsZi1zaWduZWQpMB4XDTI2MTIxMjE1MTQxNFoXDTMxMTIxMzE1MTQxNFowKTEn
 # MCUGA1UEAxMeSW50dW5lIEFwcCBXYXRjaCAoc2VsZi1zaWduZWQpMIIBojANBgkq
-# hkiG9w0BAQEFAAOCAY8AMIIBigKCAYEA27CJxI4me+XvaIJqj5+aFGaUipNFzkS2
-# cWe4TsjC8tCpDhZU49zFwjHspUSIJ3Qi78dhqzK45KLGCPh+5xOlVJbgBNFYIb6i
-# TInpCAJeCQm69aTVJnR8wuU898xETfqGYJQfCOf85fqJaGFn2OQYYhrviVEHMgh7
-# DcX+eKQDAsML7EfTAy/n3KdFWt6Tbes9n0UdWoahACpxjWuRi2voYbAx24MjBKV0
-# iG3pejQuD5pKeFsVfQ8Bx81NjNqftXv92a9Ru4iIwPfZ7QvXp9TdNwQQZBCIyp+8
-# Nvll47f9QcyNRWx18ixBEOVnnlM4P/cS+/BjhOKtNl/1NUC2M6jxCq7pLJRFpKRO
-# 85gCi0+UsqoCO7cN1tWPS69wcBrI/cBqQxq6WM/Jo1WF8DzmNpQtuELhavLLParC
-# bl2RFqFxbSY2D1ehieIdD02ak/t1uGsQz0yZigCM+uwHyM5TfLisVO4Z4BS4l+f2
-# 9bI+8FiJ/5cqV/UMuhykYbL0wN22CXqRAgMBAAGjODA2MAwGA1UdEwEB/wQCMAAw
+# hkiG9w0BAQEFAAOCAY8AMIIBigKCAYEAugW5Y3s6W80hkG7Zwmcsmr2mhUzqP8b1
+# 0u4M1kS6JMVj7Tc/8pz0ydU5T+v5dxBtMgNb9jNGyeV3Gcs1/mCz0rFV+h7KsWgS
+# gUwRr9/NwdO4qdTn7RD5aRY4DilS57y3TzlErAyueGalSpnzATC/NcGbTcM7WYJB
+# q/QjwxE6pxd1RqInnq1R0ArdxMkBQUXsl4Ljqn8fwZBSroDA1w5//47k9nEVvYor
+# QVQUG0fOAHJURt8RGKIAOIIn+tAj5CUZ7OBb9ohV2mdjQEjnlSozLlVI8zdVJup7
+# p5kDx9Mz641CmYCE4KaXYA7ISu1BElkp1i0Rk1FIzBB5OKQoqhlYL/lSxreIk849
+# qIRvDg/vH3DftUNU3Owu62Nw2RnjV0BT9fFxnKJiPnke92qehox7O0uM6D6Auv6T
+# qq1gc/IhfZGSxJ4K9c4ji8FP0O8toWTKnFMdH12d61k50TCzfZWwOIOcAqsgsNCU
+# CQtpX5MDU/fq+OfDIblzG6Q/HEsNJZ0NAgMBAAGjODA2MAwGA1UdEwEB/wQCMAAw
 # DgYDVR0PAQH/BAQDAgeAMBYGA1UdJQEB/wQMMAoGCCsGAQUFBwMDMA0GCSqGSIb3
-# DQEBCwUAA4IBgQDBSkVyY4XMKfWQ5aLfJv7iVI00nYunayfPeQ3nK5Dvwiv2Mpaq
-# XNAWNSZBLqknfl6hTs1FMu23XP6Nhi4QO2x0RchVNMlPIwyYYLDZGiikl5IPmBIo
-# e4s9/pNLeLP0X/Id3R8CsPCG9/Md6Q9L8tvwWX5OHeLsLWOwviMmXdU6NyRENxQy
-# pNrncBUeWaZxC+h2s7CGLUfl/otwx5ZpJv+0S96wDwDmIJ9Ck7CrfBvG/zw1Jjp/
-# eiDa7fAZfgUywi6lyo/30ZSpp5jitbnx6Vkq+fKdmbHif1JVCv8TFd1nzF/5vTso
-# Gtdd6N6GXzghAZFiUzM8Mqk4pQOQNQN1MEzSdAHOK/igNE411ILzyr1Bh4f51oNg
-# KIjYtIm5fm6Q5gNPBQJzu0wjcF5qaw26iHk3RqT1wVowwxD6rSnGcgTQxotEUerF
-# JQ5JQJIweHDjf0rfHJH87+09nLmGQFAnOnHAZJJ6XN8IwyheQiq8jGNFrc0SRm1T
-# xkDVdY2JzIV8gUYxggJoMIICZAIBATA2MCkxJzAlBgNVBAMTHkludHVuZSBBcHAg
-# V2F0Y2ggKHNlbGYtc2lnbmVkKQIJAP3A0fGy9GIgMA0GCWCGSAFlAwQCAQUAoIGE
+# DQEBCwUAA4IBgQAclGEJN3F7keLeT7USip7qMGXAby7ZqPqIRLyJHUYKdtqPMvIv
+# ijfCO1sGQhKRLRuAm6Exs0z/ZXcvVG9YKlitj344lFsw1Rj8ShizpVlCvZqmJTyy
+# 0nhr0WdugNSaabydWLMnXLdg6Bc43UYBq+JR+lIC1EZk1AG9lA4KHKrk38nu1kao
+# SN+8pzC/yrGcCSGNb5zVuCSV5jb/epdD9A+8XKiKkAua+DHbT7hKW7JnRTyiK9Tg
+# kZfx6KlWkzJI+9IRv0FAGbSax+y8Zsi3/Y20W4G5vlnCmtromsfdnYQAz3VkgrAq
+# bFX8vJp44XcRMvMInwIFNgl0c/x6tPXoYC48l9KDPWbAixNhEHVjchpHvJViODeq
+# y5du54JmHHoZN6r5sd2/n4tCO0TpKRgZ4p39ZwMHlSgfeNyCo+PCa1hLQApwg7jS
+# YT3yqk8OcDaGJblcBEAYhyYw0Kma9shCV6fHt2miaZGMx8pEENXzsPO5Ztp5cPCY
+# X0RSoH5+dde7LZcxggJoMIICZAIBATA2MCkxJzAlBgNVBAMTHkludHVuZSBBcHAg
+# V2F0Y2ggKHNlbGYtc2lnbmVkKQIJAJsyax3AmRbRMA0GCWCGSAFlAwQCAQUAoIGE
 # MBgGCisGAQQBgjcCAQwxCjAIoAKAAKECgAAwGQYJKoZIhvcNAQkDMQwGCisGAQQB
 # gjcCAQQwHAYKKwYBBAGCNwIBCzEOMAwGCisGAQQBgjcCARUwLwYJKoZIhvcNAQkE
-# MSIEIEL80OR1beSAxPXY8ptJ3H2tJi/+b1zRfri1OimcUVCOMA0GCSqGSIb3DQEB
-# AQUABIIBgBeNg7ng3EDqqjPjsfb4rm+mho5OeKbNXHjZNxOsIMlK2fM6XNxQKeYI
-# hPjpU3svi6MJhAhQhARpTgA/TKBVz02KPN/uK6FrspQlX2sNw2mAbP+qZ5f02vL2
-# p044kdqcuhfFKTDc3IEXT0KcU0B4dxt3VlO0KNaICng2BIhMjvisXUAPpILysPzm
-# RDW2pqQ+Cl9j1ft7mjq4HatV15MpAZ00JVTVSDzKkJl935EPL/n8hvhXOLLfrodK
-# t1X1aKDrKbc5trBFFU8Q6VTzl2EZApsh6YE6REeR44ud66TlbtJUO3I8lyUnMkDo
-# 9d4/F3Xhgg0C0RfDVaqwlYiZs1nt9h2OxlyRn23gJbvDsbBRffW2iE//8tM/3z/b
-# /kTEv6tyE7xgnU/bEqL2sfYMs4etnG0QEnmvLUmtx/eNqocZs6N9eAXfDKkaoFm1
-# AKz+2dsxm5ack5K/DbFGW0m7yyUEZVUO8uH/iHJkarM5qKZ2ZBA7KV9pLix39C/2
-# sTJw/Yc/OA==
+# MSIEIE6NIF+jiGqoqPS8+oOIB9/FbMts5BVx1DKznRkdQazOMA0GCSqGSIb3DQEB
+# AQUABIIBgLCbdMiljZFfIhX3MwftjHJ8QigFKyj8jegxpFfMsV4FNhnp3CHHfist
+# OzQSYhuINBHPCifNwCKLRF6Q/hg2avXiVBSmfCcS60I02CLqybItMfD4sVdbcOQb
+# A2yqJT/6dwXnJGLoHaXnsWqp0HwJ4bmhohFXh5KRQx8/m6Wgy3W8fEqopmDx0qNc
+# b+oJCmw5BZy/33fQ5a+pWvzvQacn2S6nTbe+8MCF+AcznXxu2wiXHfm05CVMSt/A
+# 1j2IruC5v3AMZZrYmnzRLLC0cr+vP7/KdXgMFZZvmvS021QgJlGSTeebrSpbbTzS
+# 5kliLCkG/C4RckufxfYykgfQchvYfjkeRhHcD/g66D6S/BQlCoEQgZXyUeVGraaQ
+# /EEzgPTa7G9Zcf9NUrohHZJQze1dWnD1eOm1OS5Y0GX1cLLkY10Le0WSSqhME/Ir
+# R+kgB1m62KkgaqPZyFQNACZn/srxHbej3RLe07m07vQ7keg7vm80OIKgB5LT816I
+# iULpYDpjdw==
 # SIG # End signature block

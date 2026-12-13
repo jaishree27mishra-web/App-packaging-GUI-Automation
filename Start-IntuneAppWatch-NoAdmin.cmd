@@ -5,7 +5,7 @@ rem First time on this computer: run Setup-IntuneAppWatch.cmd once.
 title Jaishree - Intune App Watch
 rem A PowerShell 7 window passes on its own module path, which breaks Windows PowerShell. Empty = Windows default.
 set "PSModulePath="
-set "IAW_PS1=%~dp0Watch-IntuneApp.ps1"
+set "IAW_PS1=%~dp0app\Watch-IntuneApp.ps1"
 set "IAW_ARGS=%*"
 echo.
 echo   Opening Intune App Watch by Jaishree...

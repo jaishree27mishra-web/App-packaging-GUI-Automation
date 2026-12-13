@@ -6,7 +6,7 @@ title Jaishree - Intune App Watch setup
 if "%~d0"=="\\" echo   Copy the folder to a local drive first, for example C:\Tools. & pause & exit /b 1
 rem A PowerShell 7 window passes on its own module path, which breaks Windows PowerShell. Empty = Windows default.
 set "PSModulePath="
-set "IAW_SETUP=%~dp0Setup-IntuneAppWatch.ps1"
+set "IAW_SETUP=%~dp0app\Setup-IntuneAppWatch.ps1"
 powershell.exe -NoProfile -Command "Unblock-File -LiteralPath $env:IAW_SETUP"
 powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File "%IAW_SETUP%" %*
 pause
