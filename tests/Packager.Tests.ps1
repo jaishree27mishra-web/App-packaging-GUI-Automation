@@ -606,7 +606,6 @@ Describe 'Folder layout: only start and setup files at the top' {
         $top = Split-Path $PSScriptRoot
         @(Get-ChildItem -LiteralPath $top -File -Filter *.ps1) | Should -HaveCount 0
         foreach ($c in Get-ChildItem -LiteralPath $top -File -Filter *.cmd) { [IO.File]::ReadAllText($c.FullName) | Should -Match '%~dp0app\\' }
-        Test-Path (Join-Path $top 'app\IntuneAppWatch.cer') | Should -BeTrue
     }
     It 'keeps Database, Reports, Changes and Logs in the folder above app' {
         $script:ToolRoot | Should -Be (Split-Path $PSScriptRoot)
@@ -712,44 +711,3 @@ Describe 'Commands tab: Download' {
     It 'has a Download button in the tab Commands' { $script:WindowXaml | Should -Match 'x:Name="CmdSave"[^>]*Content="Download"' }
 }
 
-# SIG # Begin signature block
-# MIIHIwYJKoZIhvcNAQcCoIIHFDCCBxACAQExDzANBglghkgBZQMEAgEFADB5Bgor
-# BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCCaOrw1Y+HLfXx3
-# uLDP1XfmxNkigvD0BZXpKIC1J+zh/6CCBBEwggQNMIICdaADAgECAgkAmzJrHcCZ
-# FtEwDQYJKoZIhvcNAQELBQAwKTEnMCUGA1UEAxMeSW50dW5lIEFwcCBXYXRjaCAo
-# c2VsZi1zaWduZWQpMB4XDTI2MTIxMjE1MTQxNFoXDTMxMTIxMzE1MTQxNFowKTEn
-# MCUGA1UEAxMeSW50dW5lIEFwcCBXYXRjaCAoc2VsZi1zaWduZWQpMIIBojANBgkq
-# hkiG9w0BAQEFAAOCAY8AMIIBigKCAYEAugW5Y3s6W80hkG7Zwmcsmr2mhUzqP8b1
-# 0u4M1kS6JMVj7Tc/8pz0ydU5T+v5dxBtMgNb9jNGyeV3Gcs1/mCz0rFV+h7KsWgS
-# gUwRr9/NwdO4qdTn7RD5aRY4DilS57y3TzlErAyueGalSpnzATC/NcGbTcM7WYJB
-# q/QjwxE6pxd1RqInnq1R0ArdxMkBQUXsl4Ljqn8fwZBSroDA1w5//47k9nEVvYor
-# QVQUG0fOAHJURt8RGKIAOIIn+tAj5CUZ7OBb9ohV2mdjQEjnlSozLlVI8zdVJup7
-# p5kDx9Mz641CmYCE4KaXYA7ISu1BElkp1i0Rk1FIzBB5OKQoqhlYL/lSxreIk849
-# qIRvDg/vH3DftUNU3Owu62Nw2RnjV0BT9fFxnKJiPnke92qehox7O0uM6D6Auv6T
-# qq1gc/IhfZGSxJ4K9c4ji8FP0O8toWTKnFMdH12d61k50TCzfZWwOIOcAqsgsNCU
-# CQtpX5MDU/fq+OfDIblzG6Q/HEsNJZ0NAgMBAAGjODA2MAwGA1UdEwEB/wQCMAAw
-# DgYDVR0PAQH/BAQDAgeAMBYGA1UdJQEB/wQMMAoGCCsGAQUFBwMDMA0GCSqGSIb3
-# DQEBCwUAA4IBgQAclGEJN3F7keLeT7USip7qMGXAby7ZqPqIRLyJHUYKdtqPMvIv
-# ijfCO1sGQhKRLRuAm6Exs0z/ZXcvVG9YKlitj344lFsw1Rj8ShizpVlCvZqmJTyy
-# 0nhr0WdugNSaabydWLMnXLdg6Bc43UYBq+JR+lIC1EZk1AG9lA4KHKrk38nu1kao
-# SN+8pzC/yrGcCSGNb5zVuCSV5jb/epdD9A+8XKiKkAua+DHbT7hKW7JnRTyiK9Tg
-# kZfx6KlWkzJI+9IRv0FAGbSax+y8Zsi3/Y20W4G5vlnCmtromsfdnYQAz3VkgrAq
-# bFX8vJp44XcRMvMInwIFNgl0c/x6tPXoYC48l9KDPWbAixNhEHVjchpHvJViODeq
-# y5du54JmHHoZN6r5sd2/n4tCO0TpKRgZ4p39ZwMHlSgfeNyCo+PCa1hLQApwg7jS
-# YT3yqk8OcDaGJblcBEAYhyYw0Kma9shCV6fHt2miaZGMx8pEENXzsPO5Ztp5cPCY
-# X0RSoH5+dde7LZcxggJoMIICZAIBATA2MCkxJzAlBgNVBAMTHkludHVuZSBBcHAg
-# V2F0Y2ggKHNlbGYtc2lnbmVkKQIJAJsyax3AmRbRMA0GCWCGSAFlAwQCAQUAoIGE
-# MBgGCisGAQQBgjcCAQwxCjAIoAKAAKECgAAwGQYJKoZIhvcNAQkDMQwGCisGAQQB
-# gjcCAQQwHAYKKwYBBAGCNwIBCzEOMAwGCisGAQQBgjcCARUwLwYJKoZIhvcNAQkE
-# MSIEICVuKdCgIvojnJfRR3oUNcifLZLRMLDJq7IWZJoZEEizMA0GCSqGSIb3DQEB
-# AQUABIIBgGRzNzD0gRbqVcASsuSSNDcQfNavtt7mxUJD5lLDWeGYZxnjbhFVSe91
-# TTbYpKAYPqWmnO8gIDLtxBzv16GzL2fOK/lG3+Y6Db//bNrQh5OBjkV6ndwKJ6hr
-# Cp5AWD2a3Mvv6oL04pjF70a+f6Z4drXsKeKZNdDkEid/8wrHWamy4EEdVCbzl13M
-# knEAkdv+S3YdkNgp3S7n6Ylg1P6PQvZYyYWpBhzcfkhKirc7Xpf1p6F+wqq4uM88
-# cgqIisx45KuwIdkaD8OWiNv+XomPdLKqFxk33J+1CMzOr88tr5VYW9t7ykmosz37
-# VmfzTK4YvvkhFbEbSgcw15cuROu032K2SB98l+fbpYNMInivT8JYLsgTzKrWFyNV
-# qRrwat5EwF1m6oVeJDgd3jmUfsw/jZUuvZL/xk1aa/hp3kVmwd2wFnabCOx10gSy
-# 2p/IAyeOxWbM60OTA7TnEfzQUwEbWd05gVKiD2bNxkSQ2F4zjvId63zjJ9rSY1vc
-# OBO5kL41ag==
-# SIG # End signature block

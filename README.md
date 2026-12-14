@@ -17,11 +17,9 @@ At the top of the folder are only the start and setup files. The scripts are in 
 
 1. Copy this folder to a local drive of the test VM, for example `C:\Tools\IntuneAppWatch`.
    From GitHub: **Code > Download ZIP**. Right-click the ZIP, open **Properties**, select **Unblock**, then extract it.
-2. Double-click `Setup-IntuneAppWatch.cmd`. You do not need administrator rights.
-3. Windows asks if you trust the certificate "Intune App Watch (self-signed)". Click **Yes**.
-   If you do not want to trust it, read the scripts and sign them yourself. See [Signature and execution policy](#signature-and-execution-policy).
-4. Double-click one of the start files below.
-5. Start an app in the Company Portal, or sync the device. The app appears in the list.
+2. Double-click `Setup-IntuneAppWatch.cmd`. You do not need administrator rights. See [Setup and execution policy](#setup-and-execution-policy).
+3. Double-click one of the start files below.
+4. Start an app in the Company Portal, or sync the device. The app appears in the list.
 
 | File | What starts |
 | --- | --- |
@@ -376,7 +374,7 @@ Every tested run is still saved on this computer, with the facts for an approval
 
 - Are the Intune logs readable? Does the tool run as administrator?
 - Which event logs are readable? Does the internet work? Which AI is ready?
-- Is the database open? Are all scripts signed and unchanged? Are there errors of the tool?
+- Is the database open? Does Windows block a script? Are there errors of the tool?
 
 Errors of the tool are written to `Logs\IntuneAppWatch-errors.log` in the tool folder: at most 512 KB, without passwords, with masked names.
 
@@ -480,17 +478,16 @@ Every computer gets its own file, also when the folder is copied or shared.
 - If you reset the VM to a snapshot, the database, the lists of changes, the setup and the Copilot sign-in are reset too.
 - To keep the database somewhere else, use `-DatabasePath`, one file per computer.
 
-## Signature and execution policy
+## Setup and execution policy
 
-- All scripts are signed. The setup checks this first and stops if a file was changed.
-- The setup trusts the certificate and sets the execution policy to `RemoteSigned`, both only for your user.
-- The certificate can only sign scripts. Its private key was deleted after signing, so nobody can sign anything else with it.
-- A Group Policy of your company has priority. With `AllSigned` the tool works after the setup. With `Restricted` only your IT can allow scripts.
-- Undo: `Setup-IntuneAppWatch.cmd -Remove`
+The scripts are not signed. The setup does two things, only for your user:
 
-If you change a script, sign again with `build\Sign-Tool.ps1` and run the setup again. With a certificate of your company: `build\Sign-Tool.ps1 -Thumbprint <thumbprint>`.
+- It unblocks the files of the tool. Windows blocks files that were downloaded from the internet.
+- It sets the execution policy to `RemoteSigned`. The start files also start PowerShell with `RemoteSigned`.
 
-Do not let Git or an editor change the line ends of the scripts. This breaks the signatures. The file `.gitattributes` in the repository takes care of it.
+A Group Policy of your company has priority. With `AllSigned` or `Restricted` only your IT can allow the tool.
+
+Undo: `Setup-IntuneAppWatch.cmd -Remove`. It also removes the certificate "Intune App Watch" that the setup of an older, signed version trusted.
 
 ## Options
 

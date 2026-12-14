@@ -683,23 +683,15 @@ Describe 'Start question and two windows' {
     It 'hands a picked app over once' { $f = Join-Path $TestDrive 'picks\pick-1.txt'; Receive-Pick $f | Should -BeNullOrEmpty; Send-Pick $f 'first'; Send-Pick $f "$AppA`r`n$([char]27)"; $PickFile = $f; Wait-Key 5 | Should -Be 'B'; Receive-Pick $f | Should -Be $AppA; Receive-Pick $f | Should -BeNullOrEmpty }
 }
 
-Describe 'Setup and signatures' {
-    BeforeAll {
-        $root = Split-Path $PSScriptRoot; . (Join-Path $root 'app\Setup-IntuneAppWatch.ps1')
-        $script:sd = Join-Path $TestDrive 'signed'; [void](New-Item -ItemType Directory "$sd\lib" -Force)
-        [IO.File]::WriteAllText("$sd\a.ps1", "'a'`r`n"); [IO.File]::WriteAllText("$sd\lib\b.ps1", "'b'`r`n")
-        $script:keys = { @(Get-ChildItem "$env:APPDATA\Microsoft\Crypto" -Recurse -File -Force -ErrorAction SilentlyContinue).Count }
-        $script:before = & $keys; $script:text = & (Join-Path $root 'build\Sign-Tool.ps1') -Folder $sd; $script:cert = Get-ToolCertificate "$sd\IntuneAppWatch.cer"
-    }
-    It 'signs every script and leaves no private key behind' { $text | Should -Match $cert.Thumbprint; @(Test-ToolFile $sd $cert.Thumbprint).Count | Should -Be 0; $cert.HasPrivateKey | Should -BeFalse; (& $keys) | Should -Be $before }
-    It 'puts nothing into the certificate stores' { @(Get-ChildItem Cert:\CurrentUser -Recurse -ErrorAction SilentlyContinue | Where-Object { $_.Thumbprint -eq $cert.Thumbprint }).Count | Should -Be 0 }
-    It 'finds a changed, an unsigned and a foreign script' {
-        $c = Join-Path $TestDrive 'changed'; Copy-Item $sd $c -Recurse; [IO.File]::WriteAllText("$c\a.ps1", [IO.File]::ReadAllText("$c\a.ps1").Replace("'a'", "'x'")); [IO.File]::WriteAllText("$c\new.ps1", "'n'")
-        $r = @(Test-ToolFile $c $cert.Thumbprint); ($r.Name | Sort-Object) -join ',' | Should -Be 'a.ps1,new.ps1'; @(Test-ToolFile $sd ('0' * 40)).Count | Should -Be 2
+Describe 'Setup' {
+    BeforeAll { $root = Split-Path $PSScriptRoot; . (Join-Path $root 'app\Setup-IntuneAppWatch.ps1') }
+    It 'has no certificate, no signing tool and no signature block' {
+        @(Get-ChildItem -LiteralPath $root -Recurse -File | Where-Object { $_.Extension -eq '.cer' -or $_.Name -eq 'Sign-Tool.ps1' }) | Should -HaveCount 0
+        @(Get-ChildItem -LiteralPath $root -Recurse -File -Filter *.ps1 | Select-String -SimpleMatch ('# SIG # Begin' + ' signature block') -List) | Should -HaveCount 0
     }
     It 'sets RemoteSigned when there is no policy, keeps another one, and names a Group Policy: <Now>/<Gpo>' -ForEach @(
         @{ Now = 'Undefined'; Gpo = 'Undefined'; Sets = 1; Ok = $true; T = 'RemoteSigned' }, @{ Now = 'AllSigned'; Gpo = 'Undefined'; Sets = 0; Ok = $true; T = 'AllSigned' }
-        @{ Now = 'Undefined'; Gpo = 'AllSigned'; Sets = 1; Ok = $true; T = 'Group Policy' }, @{ Now = 'Undefined'; Gpo = 'Restricted'; Sets = 1; Ok = $false; T = 'Only your IT' }
+        @{ Now = 'Undefined'; Gpo = 'AllSigned'; Sets = 1; Ok = $false; T = 'only signed' }, @{ Now = 'Undefined'; Gpo = 'RemoteSigned'; Sets = 1; Ok = $true; T = 'Group Policy' }, @{ Now = 'Undefined'; Gpo = 'Restricted'; Sets = 1; Ok = $false; T = 'Only your IT' }
     ) {
         $script:now = $Now; $script:gpo = $Gpo
         Mock Get-ExecutionPolicy { if ("$Scope" -eq 'CurrentUser') { $script:now } elseif ("$Scope" -eq 'MachinePolicy') { $script:gpo } else { 'Undefined' } }
@@ -1098,44 +1090,3 @@ Describe 'Suspected file' {
     }
 }
 
-# SIG # Begin signature block
-# MIIHIwYJKoZIhvcNAQcCoIIHFDCCBxACAQExDzANBglghkgBZQMEAgEFADB5Bgor
-# BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCDbgKU77sLlbCxu
-# +itZn3zs2JcpWAuc5EVUevAfoBaBaaCCBBEwggQNMIICdaADAgECAgkAmzJrHcCZ
-# FtEwDQYJKoZIhvcNAQELBQAwKTEnMCUGA1UEAxMeSW50dW5lIEFwcCBXYXRjaCAo
-# c2VsZi1zaWduZWQpMB4XDTI2MTIxMjE1MTQxNFoXDTMxMTIxMzE1MTQxNFowKTEn
-# MCUGA1UEAxMeSW50dW5lIEFwcCBXYXRjaCAoc2VsZi1zaWduZWQpMIIBojANBgkq
-# hkiG9w0BAQEFAAOCAY8AMIIBigKCAYEAugW5Y3s6W80hkG7Zwmcsmr2mhUzqP8b1
-# 0u4M1kS6JMVj7Tc/8pz0ydU5T+v5dxBtMgNb9jNGyeV3Gcs1/mCz0rFV+h7KsWgS
-# gUwRr9/NwdO4qdTn7RD5aRY4DilS57y3TzlErAyueGalSpnzATC/NcGbTcM7WYJB
-# q/QjwxE6pxd1RqInnq1R0ArdxMkBQUXsl4Ljqn8fwZBSroDA1w5//47k9nEVvYor
-# QVQUG0fOAHJURt8RGKIAOIIn+tAj5CUZ7OBb9ohV2mdjQEjnlSozLlVI8zdVJup7
-# p5kDx9Mz641CmYCE4KaXYA7ISu1BElkp1i0Rk1FIzBB5OKQoqhlYL/lSxreIk849
-# qIRvDg/vH3DftUNU3Owu62Nw2RnjV0BT9fFxnKJiPnke92qehox7O0uM6D6Auv6T
-# qq1gc/IhfZGSxJ4K9c4ji8FP0O8toWTKnFMdH12d61k50TCzfZWwOIOcAqsgsNCU
-# CQtpX5MDU/fq+OfDIblzG6Q/HEsNJZ0NAgMBAAGjODA2MAwGA1UdEwEB/wQCMAAw
-# DgYDVR0PAQH/BAQDAgeAMBYGA1UdJQEB/wQMMAoGCCsGAQUFBwMDMA0GCSqGSIb3
-# DQEBCwUAA4IBgQAclGEJN3F7keLeT7USip7qMGXAby7ZqPqIRLyJHUYKdtqPMvIv
-# ijfCO1sGQhKRLRuAm6Exs0z/ZXcvVG9YKlitj344lFsw1Rj8ShizpVlCvZqmJTyy
-# 0nhr0WdugNSaabydWLMnXLdg6Bc43UYBq+JR+lIC1EZk1AG9lA4KHKrk38nu1kao
-# SN+8pzC/yrGcCSGNb5zVuCSV5jb/epdD9A+8XKiKkAua+DHbT7hKW7JnRTyiK9Tg
-# kZfx6KlWkzJI+9IRv0FAGbSax+y8Zsi3/Y20W4G5vlnCmtromsfdnYQAz3VkgrAq
-# bFX8vJp44XcRMvMInwIFNgl0c/x6tPXoYC48l9KDPWbAixNhEHVjchpHvJViODeq
-# y5du54JmHHoZN6r5sd2/n4tCO0TpKRgZ4p39ZwMHlSgfeNyCo+PCa1hLQApwg7jS
-# YT3yqk8OcDaGJblcBEAYhyYw0Kma9shCV6fHt2miaZGMx8pEENXzsPO5Ztp5cPCY
-# X0RSoH5+dde7LZcxggJoMIICZAIBATA2MCkxJzAlBgNVBAMTHkludHVuZSBBcHAg
-# V2F0Y2ggKHNlbGYtc2lnbmVkKQIJAJsyax3AmRbRMA0GCWCGSAFlAwQCAQUAoIGE
-# MBgGCisGAQQBgjcCAQwxCjAIoAKAAKECgAAwGQYJKoZIhvcNAQkDMQwGCisGAQQB
-# gjcCAQQwHAYKKwYBBAGCNwIBCzEOMAwGCisGAQQBgjcCARUwLwYJKoZIhvcNAQkE
-# MSIEIE6NIF+jiGqoqPS8+oOIB9/FbMts5BVx1DKznRkdQazOMA0GCSqGSIb3DQEB
-# AQUABIIBgLCbdMiljZFfIhX3MwftjHJ8QigFKyj8jegxpFfMsV4FNhnp3CHHfist
-# OzQSYhuINBHPCifNwCKLRF6Q/hg2avXiVBSmfCcS60I02CLqybItMfD4sVdbcOQb
-# A2yqJT/6dwXnJGLoHaXnsWqp0HwJ4bmhohFXh5KRQx8/m6Wgy3W8fEqopmDx0qNc
-# b+oJCmw5BZy/33fQ5a+pWvzvQacn2S6nTbe+8MCF+AcznXxu2wiXHfm05CVMSt/A
-# 1j2IruC5v3AMZZrYmnzRLLC0cr+vP7/KdXgMFZZvmvS021QgJlGSTeebrSpbbTzS
-# 5kliLCkG/C4RckufxfYykgfQchvYfjkeRhHcD/g66D6S/BQlCoEQgZXyUeVGraaQ
-# /EEzgPTa7G9Zcf9NUrohHZJQze1dWnD1eOm1OS5Y0GX1cLLkY10Le0WSSqhME/Ir
-# R+kgB1m62KkgaqPZyFQNACZn/srxHbej3RLe07m07vQ7keg7vm80OIKgB5LT816I
-# iULpYDpjdw==
-# SIG # End signature block

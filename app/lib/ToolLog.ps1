@@ -97,12 +97,12 @@ function Get-SelfCheck {
     if ($script:DbPath -and (Test-Path -LiteralPath $script:DbPath)) {
         try { $n = @(Invoke-Db { param($sql) & $sql 'SELECT COUNT(*) AS N FROM App' })[0].N; & $add 'Database' 'Ok' "$n apps in $script:DbPath" } catch { & $add 'Database' 'Bad' "Not readable: $($_.Exception.GetBaseException().Message)" 'Close other copies of the tool and try again.' }
     } else { & $add 'Database' 'Warn' 'Not open. Results are not saved.' 'Check that the tool folder can be written, or start without -NoDatabase.' }
-    # Signature of the scripts
+    # Scripts from the internet are blocked by Windows until the setup unblocks them.
     try {
         $files = @(Get-ChildItem -LiteralPath $Folder -Filter *.ps1 -Recurse -File)
-        $bads = @($files | Where-Object { (Get-AuthenticodeSignature -LiteralPath $_.FullName).Status -in 'NotSigned', 'HashMismatch', 'NotTrusted' -and -not (Test-SignedLikeTool $_.FullName) } | ForEach-Object { $_.Name })
-        if ($bads.Count) { & $add 'Signature' 'Bad' "Changed or not signed: $(($bads | Select-Object -First 5) -join ', ')" 'Copy the tool again, then run Setup-IntuneAppWatch.cmd.' } else { & $add 'Signature' 'Ok' "$($files.Count) scripts are signed and unchanged." }
-    } catch { & $add 'Signature' 'Warn' "Not checked: $($_.Exception.GetBaseException().Message)" }
+        $bads = @($files | Where-Object { Get-Item -LiteralPath $_.FullName -Stream Zone.Identifier -ErrorAction SilentlyContinue } | ForEach-Object { $_.Name })
+        if ($bads.Count) { & $add 'Scripts' 'Bad' "Blocked by Windows: $(($bads | Select-Object -First 5) -join ', ')" 'Run Setup-IntuneAppWatch.cmd.' } else { & $add 'Scripts' 'Ok' "$($files.Count) scripts, none blocked." }
+    } catch { & $add 'Scripts' 'Warn' "Not checked: $($_.Exception.GetBaseException().Message)" }
     # The error log of the tool
     $log = Get-ToolLogFile
     if ($log -and (Test-Path -LiteralPath $log)) { $n = @(Get-Content -LiteralPath $log -ErrorAction SilentlyContinue).Count; & $add 'Tool errors' $(if ($n) { 'Warn' } else { 'Ok' }) "$n lines in $log" $(if ($n) { 'Download logs adds this file. Send it with your feedback.' }) } else { & $add 'Tool errors' 'Ok' 'No errors of the tool so far.' }
@@ -118,13 +118,6 @@ function Get-EventProblemKind {
     return 'Unreadable'
 }
 
-function Test-SignedLikeTool {
-    # Self-signed scripts are "not trusted" until Setup-IntuneAppWatch.cmd trusts the certificate. Unchanged is what counts here.
-    param([string]$Path)
-    $s = Get-AuthenticodeSignature -LiteralPath $Path
-    return ($s.Status -eq 'UnknownError' -or ($s.Status -eq 'NotTrusted' -and $s.SignerCertificate -and $s.SignerCertificate.Subject -like '*Intune App Watch*'))
-}
-
 function Write-SelfCheck {
     # The self-check in the console.
     param([object[]]$List)
@@ -136,44 +129,3 @@ function Write-SelfCheck {
     }
 }
 
-# SIG # Begin signature block
-# MIIHIwYJKoZIhvcNAQcCoIIHFDCCBxACAQExDzANBglghkgBZQMEAgEFADB5Bgor
-# BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCDktSO5kJ6Bh8SY
-# os8dcfCQPSyz2Wb35hcLh1qyrVnHpqCCBBEwggQNMIICdaADAgECAgkAmzJrHcCZ
-# FtEwDQYJKoZIhvcNAQELBQAwKTEnMCUGA1UEAxMeSW50dW5lIEFwcCBXYXRjaCAo
-# c2VsZi1zaWduZWQpMB4XDTI2MTIxMjE1MTQxNFoXDTMxMTIxMzE1MTQxNFowKTEn
-# MCUGA1UEAxMeSW50dW5lIEFwcCBXYXRjaCAoc2VsZi1zaWduZWQpMIIBojANBgkq
-# hkiG9w0BAQEFAAOCAY8AMIIBigKCAYEAugW5Y3s6W80hkG7Zwmcsmr2mhUzqP8b1
-# 0u4M1kS6JMVj7Tc/8pz0ydU5T+v5dxBtMgNb9jNGyeV3Gcs1/mCz0rFV+h7KsWgS
-# gUwRr9/NwdO4qdTn7RD5aRY4DilS57y3TzlErAyueGalSpnzATC/NcGbTcM7WYJB
-# q/QjwxE6pxd1RqInnq1R0ArdxMkBQUXsl4Ljqn8fwZBSroDA1w5//47k9nEVvYor
-# QVQUG0fOAHJURt8RGKIAOIIn+tAj5CUZ7OBb9ohV2mdjQEjnlSozLlVI8zdVJup7
-# p5kDx9Mz641CmYCE4KaXYA7ISu1BElkp1i0Rk1FIzBB5OKQoqhlYL/lSxreIk849
-# qIRvDg/vH3DftUNU3Owu62Nw2RnjV0BT9fFxnKJiPnke92qehox7O0uM6D6Auv6T
-# qq1gc/IhfZGSxJ4K9c4ji8FP0O8toWTKnFMdH12d61k50TCzfZWwOIOcAqsgsNCU
-# CQtpX5MDU/fq+OfDIblzG6Q/HEsNJZ0NAgMBAAGjODA2MAwGA1UdEwEB/wQCMAAw
-# DgYDVR0PAQH/BAQDAgeAMBYGA1UdJQEB/wQMMAoGCCsGAQUFBwMDMA0GCSqGSIb3
-# DQEBCwUAA4IBgQAclGEJN3F7keLeT7USip7qMGXAby7ZqPqIRLyJHUYKdtqPMvIv
-# ijfCO1sGQhKRLRuAm6Exs0z/ZXcvVG9YKlitj344lFsw1Rj8ShizpVlCvZqmJTyy
-# 0nhr0WdugNSaabydWLMnXLdg6Bc43UYBq+JR+lIC1EZk1AG9lA4KHKrk38nu1kao
-# SN+8pzC/yrGcCSGNb5zVuCSV5jb/epdD9A+8XKiKkAua+DHbT7hKW7JnRTyiK9Tg
-# kZfx6KlWkzJI+9IRv0FAGbSax+y8Zsi3/Y20W4G5vlnCmtromsfdnYQAz3VkgrAq
-# bFX8vJp44XcRMvMInwIFNgl0c/x6tPXoYC48l9KDPWbAixNhEHVjchpHvJViODeq
-# y5du54JmHHoZN6r5sd2/n4tCO0TpKRgZ4p39ZwMHlSgfeNyCo+PCa1hLQApwg7jS
-# YT3yqk8OcDaGJblcBEAYhyYw0Kma9shCV6fHt2miaZGMx8pEENXzsPO5Ztp5cPCY
-# X0RSoH5+dde7LZcxggJoMIICZAIBATA2MCkxJzAlBgNVBAMTHkludHVuZSBBcHAg
-# V2F0Y2ggKHNlbGYtc2lnbmVkKQIJAJsyax3AmRbRMA0GCWCGSAFlAwQCAQUAoIGE
-# MBgGCisGAQQBgjcCAQwxCjAIoAKAAKECgAAwGQYJKoZIhvcNAQkDMQwGCisGAQQB
-# gjcCAQQwHAYKKwYBBAGCNwIBCzEOMAwGCisGAQQBgjcCARUwLwYJKoZIhvcNAQkE
-# MSIEIGj8ye4SCyVUcXzLoTT4/k96lrpWgx9wWVZWs6RkOZTzMA0GCSqGSIb3DQEB
-# AQUABIIBgE7RCM2xE6sE/xgKbpcI0x4XMbUJOXUKAKusvqxqkyNwhxATu2EZ41ov
-# wlG7hoJ9saxWJTNR/P+z6/qw9Zm23p0LDCTjdoO2UIy7bFQXxYjHSCWS7RZHNXh/
-# S+MQl2SllDMEaYTySrlY6Wg9TnHW/2t9gb/dqL1lOQIHUy7KzbUJKGDDR76Sw09Q
-# pONarCeK0mvoXfnrND/fsn1/3zw5kRPjn16xAas0X/hZ0e/XFBRf2YwnhQKSnLX8
-# 38r0NgZ+7iOV0KFvJQXLvaQmAlNGEV7nmU+ULknRiRmoRUlqFox0P7LugK3xXU7w
-# Z48wVqA/xpJwPoFwGLrBsGiaHMfF/HlWTu8Ww+pQ/nMdFgrBjDUgAEp3JvXJaOac
-# 7zyfPrYuAo0HmDyupzjIiRtlia+gwjFXMJ4ByTIGM+xofn89I7RQ8Q4nyZ2fBkTP
-# Aq82IEacFG3jZ0veT6s0JpNa7+B34DmgJKasSBKqf6Ud9IPZ+a7TPYxd5KRp7c0D
-# maAyKfOuQA==
-# SIG # End signature block

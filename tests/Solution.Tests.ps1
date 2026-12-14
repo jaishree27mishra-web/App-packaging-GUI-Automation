@@ -417,56 +417,15 @@ Describe 'Fewer mistakes' {
         Get-EventProblemKind (& $e (New-Object Diagnostics.Eventing.Reader.EventLogNotFoundException 'x') 'GetEventLogNotFound') | Should -Be 'Missing'
         Get-EventProblemKind (& $e (New-Object UnauthorizedAccessException 'x') 'LogInfoUnavailable') | Should -Be 'Unreadable'
     }
-    It 'checks itself: logs, administrator, event logs, internet, AI, database and signature' {
+    It 'checks itself: logs, administrator, event logs, internet, AI, database and blocked scripts' {
         Mock Get-WinEvent {}; Mock Test-Admin { $false }; Mock Get-LocalAiState { [pscustomobject]@{ Ready = $false; Text = 'not set up' } }; Mock Get-CopilotSetting { [pscustomobject]@{ On = $false } }
-        $dir = Join-Path $TestDrive 'tool'; [void](New-Item -ItemType Directory -Path $dir -Force); Set-Content -LiteralPath (Join-Path $dir 'x.ps1') 'Write-Output 1'
+        $dir = Join-Path $TestDrive 'tool'; [void](New-Item -ItemType Directory -Path $dir -Force); Set-Content -LiteralPath (Join-Path $dir 'x.ps1') 'Write-Output 1'; Set-Content -LiteralPath (Join-Path $dir 'x.ps1') -Stream Zone.Identifier "[ZoneTransfer]`r`nZoneId=3"
         $old = $script:DbPath; $script:DbPath = $null
         try { $r = @(Get-SelfCheck (Join-Path $TestDrive 'no-logs') $dir -NoInternet) } finally { $script:DbPath = $old }
-        $r.Part | Should -Be 'Intune logs', 'Administrator', 'Event logs', 'Internet', 'AI', 'Database', 'Signature', 'Tool errors'
+        $r.Part | Should -Be 'Intune logs', 'Administrator', 'Event logs', 'Internet', 'AI', 'Database', 'Scripts', 'Tool errors'
         ($r | Where-Object Part -eq 'Intune logs').State | Should -Be 'Bad'; ($r | Where-Object Part -eq 'Internet').Text | Should -Match 'Not tested'
-        ($r | Where-Object Part -eq 'Signature').State | Should -Be 'Bad'; ($r | Where-Object Part -eq 'Signature').Text | Should -Match 'x\.ps1'
+        ($r | Where-Object Part -eq 'Scripts').State | Should -Be 'Bad'; ($r | Where-Object Part -eq 'Scripts').Text | Should -Match 'x\.ps1'
         ($r | Where-Object Part -eq 'AI').Todo | Should -Match 'AI settings'; { Write-SelfCheck $r 6>$null } | Should -Not -Throw
         (Get-Command (Join-Path $PSScriptRoot '..\app\Watch-IntuneApp.ps1')).Parameters.ContainsKey('SelfCheck') | Should -BeTrue
     }
 }
-# SIG # Begin signature block
-# MIIHIwYJKoZIhvcNAQcCoIIHFDCCBxACAQExDzANBglghkgBZQMEAgEFADB5Bgor
-# BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCDHOBnLILmLx1Pp
-# 2KC8TROGBaHZOT88vTbTATfWlKLWHqCCBBEwggQNMIICdaADAgECAgkAmzJrHcCZ
-# FtEwDQYJKoZIhvcNAQELBQAwKTEnMCUGA1UEAxMeSW50dW5lIEFwcCBXYXRjaCAo
-# c2VsZi1zaWduZWQpMB4XDTI2MTIxMjE1MTQxNFoXDTMxMTIxMzE1MTQxNFowKTEn
-# MCUGA1UEAxMeSW50dW5lIEFwcCBXYXRjaCAoc2VsZi1zaWduZWQpMIIBojANBgkq
-# hkiG9w0BAQEFAAOCAY8AMIIBigKCAYEAugW5Y3s6W80hkG7Zwmcsmr2mhUzqP8b1
-# 0u4M1kS6JMVj7Tc/8pz0ydU5T+v5dxBtMgNb9jNGyeV3Gcs1/mCz0rFV+h7KsWgS
-# gUwRr9/NwdO4qdTn7RD5aRY4DilS57y3TzlErAyueGalSpnzATC/NcGbTcM7WYJB
-# q/QjwxE6pxd1RqInnq1R0ArdxMkBQUXsl4Ljqn8fwZBSroDA1w5//47k9nEVvYor
-# QVQUG0fOAHJURt8RGKIAOIIn+tAj5CUZ7OBb9ohV2mdjQEjnlSozLlVI8zdVJup7
-# p5kDx9Mz641CmYCE4KaXYA7ISu1BElkp1i0Rk1FIzBB5OKQoqhlYL/lSxreIk849
-# qIRvDg/vH3DftUNU3Owu62Nw2RnjV0BT9fFxnKJiPnke92qehox7O0uM6D6Auv6T
-# qq1gc/IhfZGSxJ4K9c4ji8FP0O8toWTKnFMdH12d61k50TCzfZWwOIOcAqsgsNCU
-# CQtpX5MDU/fq+OfDIblzG6Q/HEsNJZ0NAgMBAAGjODA2MAwGA1UdEwEB/wQCMAAw
-# DgYDVR0PAQH/BAQDAgeAMBYGA1UdJQEB/wQMMAoGCCsGAQUFBwMDMA0GCSqGSIb3
-# DQEBCwUAA4IBgQAclGEJN3F7keLeT7USip7qMGXAby7ZqPqIRLyJHUYKdtqPMvIv
-# ijfCO1sGQhKRLRuAm6Exs0z/ZXcvVG9YKlitj344lFsw1Rj8ShizpVlCvZqmJTyy
-# 0nhr0WdugNSaabydWLMnXLdg6Bc43UYBq+JR+lIC1EZk1AG9lA4KHKrk38nu1kao
-# SN+8pzC/yrGcCSGNb5zVuCSV5jb/epdD9A+8XKiKkAua+DHbT7hKW7JnRTyiK9Tg
-# kZfx6KlWkzJI+9IRv0FAGbSax+y8Zsi3/Y20W4G5vlnCmtromsfdnYQAz3VkgrAq
-# bFX8vJp44XcRMvMInwIFNgl0c/x6tPXoYC48l9KDPWbAixNhEHVjchpHvJViODeq
-# y5du54JmHHoZN6r5sd2/n4tCO0TpKRgZ4p39ZwMHlSgfeNyCo+PCa1hLQApwg7jS
-# YT3yqk8OcDaGJblcBEAYhyYw0Kma9shCV6fHt2miaZGMx8pEENXzsPO5Ztp5cPCY
-# X0RSoH5+dde7LZcxggJoMIICZAIBATA2MCkxJzAlBgNVBAMTHkludHVuZSBBcHAg
-# V2F0Y2ggKHNlbGYtc2lnbmVkKQIJAJsyax3AmRbRMA0GCWCGSAFlAwQCAQUAoIGE
-# MBgGCisGAQQBgjcCAQwxCjAIoAKAAKECgAAwGQYJKoZIhvcNAQkDMQwGCisGAQQB
-# gjcCAQQwHAYKKwYBBAGCNwIBCzEOMAwGCisGAQQBgjcCARUwLwYJKoZIhvcNAQkE
-# MSIEIHXINwzZ68N4au64AsKfEdsjlAxegEY43SCtZSAjSJ9PMA0GCSqGSIb3DQEB
-# AQUABIIBgF8KMG9CsUUWcuSUEeplR503eRNPsBIHeENlAAPbgztijPBL/pxzwRcO
-# l0iBoOarQT0hLrLF4PJJ9c4WIwaFDP9XEzCkBFNgK85mtQ33mGNTbuw261fQh5q6
-# qjUYm6mhZTZgSxu2kUQfIHd9K3c49jH3o6FngCnRXMbBo2y4h756FzNCIeh9sG0x
-# iWTcSz0td6nmmLgBjCAmKXPi4GsE7QqziIIZSLvqisa8dCaWaxwL+F8oI4Uqz+k9
-# HieeE27k8j5oR/pxSzLIBl0xgeT80Jr4YHxJWFvRKow9YXX6+OsE6E2vD7ciqZ/L
-# 0lb0wY7gCmokWvIa1S7eJEn8FIEdysdkJNzXUw2NjmkJQdCmiGeMNvKcp/ulJsYK
-# +Q2Zr+946EzoWRrbEo0USB/jfrGnb0zS2BPgZmdOev3e/XHNj1p8Pxi0udaFq+2b
-# 6gurvlFC8REFpOAQ1syzf5OBusbi19ErPpn48cIIXOscUKJCjHw3kHcweD5Ge/0J
-# jPHWT9PHDw==
-# SIG # End signature block
