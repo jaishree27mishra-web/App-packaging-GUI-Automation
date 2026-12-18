@@ -52,7 +52,7 @@ Describe 'Logs and solution' {
     }
     It 'puts the same content into the HTML report and the text for Download logs' {
         $an = Get-Case $Fail1603; $f = Join-Path $TestDrive 'r.html'; [void](New-HtmlReport $an $f); $h = Get-Content -LiteralPath $f -Raw
-        $h | Should -Match 'Logs &amp; solution'; $h | Should -Match 'Package check'; $h | Should -Match 'Jaishree'; $h | Should -Match 'Decisive lines'
+        $h | Should -Match 'Logs &amp; solution'; $h | Should -Match 'Package check'; $h | Should -Match 'Intune App Log Analyzer\+AI'; $h | Should -Match 'Decisive lines'
         $t = "$(Get-SolutionText (Get-Solution $an))"; $t | Should -Match 'LOGS AND SOLUTION'; $t | Should -Match 'Decisive lines'
     }
     It 'reads the MSI log: failed action, custom action and message, and ranks it medium (1722: the reason is inside the custom action)' {
@@ -354,7 +354,7 @@ Describe 'Device overview' {
         $o = Get-DeviceOverview $rows $now
         $o.Counts['Failed'] | Should -Be 2; $o.Counts['Works'] | Should -Be 1; $o.Counts['Waiting'] | Should -Be 1; $o.Counts['Not for this device'] | Should -Be 1; $o.Counts['Unclear'] | Should -Be 1
         (@($o.Groups)[0]).Count | Should -Be 2; (@($o.Groups)[0]).Bucket | Should -Be 'Failed'; $o.First[0].Name | Should -Be 'Contoso Reader'; $o.First.Name | Should -Contain 'Litware Notes'
-        $f = Export-DeviceOverview $o (Join-Path $TestDrive 'ov'); Test-Path -LiteralPath $f | Should -BeTrue; Get-Content -LiteralPath $f -Raw | Should -Match 'Jaishree'
+        $f = Export-DeviceOverview $o (Join-Path $TestDrive 'ov'); Test-Path -LiteralPath $f | Should -BeTrue; Get-Content -LiteralPath $f -Raw | Should -Match 'Intune App Log Analyzer\+AI'
         $csv = @(Get-ChildItem -LiteralPath (Join-Path $TestDrive 'ov') -Filter *.csv); $csv.Count | Should -Be 1; @(Import-Csv $csv[0].FullName -UseCulture).Count | Should -Be 6
     }
 }
@@ -381,7 +381,7 @@ Describe 'Test record and ratings' {
         $bad = @($rows | Where-Object { $_.Result -eq 'FAILED' })[0]; $bad.ExitCode | Should -Be '1603'; $bad.Computer | Should -Not -BeNullOrEmpty; $bad.Name | Should -Be 'Contoso Reader 1.0'
         Set-TestNote $bad.AttemptKey 'Tested with the QA team'; @(Get-TestRecord | Where-Object { $_.AttemptKey -eq $bad.AttemptKey })[0].Note | Should -Be 'Tested with the QA team'
         $f = Export-TestRecord @(Get-TestRecord) (Join-Path $TestDrive 'rec'); $h = Get-Content -LiteralPath $f -Raw
-        $h | Should -Match 'Jaishree'; $h | Should -Match 'Approved by'; $h | Should -Match 'Contoso Reader 1\.0'; $h | Should -Match 'Tested with the QA team'
+        $h | Should -Match 'Intune App Log Analyzer\+AI'; $h | Should -Match 'Approved by'; $h | Should -Match 'Contoso Reader 1\.0'; $h | Should -Match 'Tested with the QA team'
         @(Get-TestRecordBlock (Get-TestRecord)).Count | Should -BeGreaterThan 0
     }
     It 'puts a fix that worked first next time' {

@@ -72,7 +72,7 @@ function Show-Notice {
     try {
         if (-not $script:Notice) {
             Add-Type -AssemblyName System.Windows.Forms, System.Drawing
-            $n = New-Object Windows.Forms.NotifyIcon; $n.Icon = New-ToolIcon 32; $n.Text = "$script:Author - Intune App Watch"
+            $n = New-Object Windows.Forms.NotifyIcon; $n.Icon = New-ToolIcon 32; $n.Text = $script:ToolName
             if ($OnClick) { $n.add_BalloonTipClicked($OnClick) }
             $script:Notice = [pscustomobject]@{ Icon = $n; Until = [datetime]::MinValue }
         }

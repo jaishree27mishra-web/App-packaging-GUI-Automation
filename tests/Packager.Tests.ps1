@@ -405,7 +405,7 @@ Describe 'P4 Diagnostics ZIP import' {
         $script:Zip = Join-Path $TestDrive 'diag.zip'; Add-Type -AssemblyName System.IO.Compression.FileSystem; [IO.Compression.ZipFile]::CreateFromDirectory($src, $Zip)
     }
     It 'unpacks the ZIP to the TEMP folder of the tool and finds the Intune logs' {
-        $p = Resolve-LogPath $Zip; $p | Should -BeLike (Join-Path $TestDrive 'zipout\diag-*\FoldersFiles*'); Test-Path (Join-Path $p 'AppWorkload.log') | Should -BeTrue
+        $p = Resolve-LogPath $Zip; $p | Should -BeLike (Join-Path $TestDrive 'zipout\diag-*\Intune logs'); Test-Path (Join-Path $p 'AppWorkload.log') | Should -BeTrue
     }
     It 'reads the registry export and the programs list of the package, labelled as such' {
         $root = Get-CollectedRoot (Resolve-LogPath $Zip)
@@ -446,7 +446,7 @@ Describe 'P4 Approval facts in the test record' {
     It 'exports one app as HTML, CSV and JSON with the facts and the package check' {
         [void](New-P4Db); $an = Get-Case $Fail1603; [void](Save-TestResult $an)
         $f = Export-TestRecord @(Get-TestRecord -App 'Contoso Reader') (Join-Path $TestDrive 'rec4') 'Contoso Reader'
-        $h = Get-Content -LiteralPath $f -Raw; $h | Should -Match 'Jaishree'; $h | Should -Match 'Run as'; $h | Should -Match 'Package check'; $h | Should -Match ([regex]::Escape($AppA))
+        $h = Get-Content -LiteralPath $f -Raw; $h | Should -Match 'Intune App Log Analyzer\+AI'; $h | Should -Not -Match 'Jaishree'; $h | Should -Match 'Run as'; $h | Should -Match 'Package check'; $h | Should -Match ([regex]::Escape($AppA))
         $csv = [IO.Path]::ChangeExtension($f, 'csv'); $json = [IO.Path]::ChangeExtension($f, 'json'); Test-Path $csv | Should -BeTrue; Test-Path $json | Should -BeTrue
         $j = Get-Content $json -Raw | ConvertFrom-Json; $j.HtmlSha256 | Should -Be (Get-FileHash $f -Algorithm SHA256).Hash; $j.Runs[0].AppId | Should -Be $AppA
     }
@@ -629,7 +629,7 @@ Describe 'Logs analysed starts closed' {
 
 Describe 'Analyze logs of another machine: fast and visible' {
     It 'unpacks only what the tool reads' {
-        Get-ZipTarget '(64) FoldersFiles ProgramData_Microsoft_IntuneManagementExtension_Logs/appworkload.log' | Should -Be '(64) FoldersFiles ProgramData_Microsoft_IntuneManagementExtension_Logs\appworkload.log'
+        Get-ZipTarget '(64) FoldersFiles ProgramData_Microsoft_IntuneManagementExtension_Logs/appworkload.log' | Should -Be 'Intune logs\appworkload.log'
         Get-ZipTarget '(45) Events Application Events.evtx' | Should -Not -BeNullOrEmpty
         Get-ZipTarget '(77) FoldersFiles windir_ccm_logs_log/AppEnforce.log' | Should -Be 'Configuration Manager logs\AppEnforce.log'
         Get-ZipTarget '(77) FoldersFiles windir_ccm_logs_log/CcmExec.log' | Should -BeNullOrEmpty
@@ -657,9 +657,9 @@ Describe 'Analyze logs of another machine: fast and visible' {
     }
     It 'shows the Settings menu with the new names and without the test record' {
         $m = (Get-Command Open-ToolMenu).ScriptBlock.ToString()
-        foreach ($x in 'Known errors on this machine', 'Analyze logs of another machine', 'Analyze app before packaging', 'AI settings') { $m | Should -Match ([regex]::Escape("'$x'")) }
+        foreach ($x in 'Known errors on this machine', 'Analyze app before packaging', 'AI settings', 'About') { $m | Should -Match ([regex]::Escape("'$x'")) }
         $m | Should -Not -Match "'Test record"
-        $script:WindowXaml | Should -Match 'AutomationProperties.Name="Settings"'
+        $script:WindowXaml | Should -Match 'AutomationProperties.Name="Settings"'; $script:WindowXaml | Should -Match 'x:Name="OtherLogs"' -Because 'the logs of another machine have their own button next to Settings'
     }
 }
 
@@ -711,3 +711,158 @@ Describe 'Commands tab: Download' {
     It 'has a Download button in the tab Commands' { $script:WindowXaml | Should -Match 'x:Name="CmdSave"[^>]*Content="Download"' }
 }
 
+
+Describe 'R18-1 Architecture values of the Intune logs' {
+    # AppWorkload.log: "RequiredOSArchitecture: 48, ... AllowedArchitectures: Arm64, X64" and "RequiredOSArchitecture is 0 or 3, skip check."
+    BeforeAll { function Get-ArchRow { param([int]$Value, [string]$Arch = 'x64') $p = New-FakePolicy; $p['RequirementRules'] = '{"RequiredOSArchitecture":' + $Value + '}'; @(Get-RequirementCheck $p ([pscustomobject]@{ Arch = $Arch; Build = '10.0.26200'; FreeMB = 9000; MemoryMB = 9000; Cpus = 8; SpeedMHz = 3000 }))[0] } }
+    It 'value <V> on <A> is <Want>' -ForEach @(
+        @{ V = 48; A = 'x64'; Want = 'Met'; Text = 'Architecture: x64, ARM64' }, @{ V = 48; A = 'ARM64'; Want = 'Met'; Text = 'Architecture: x64, ARM64' }, @{ V = 32; A = 'x64'; Want = 'Met'; Text = 'Architecture: x64' }
+        @{ V = 16; A = 'x64'; Want = 'Not met'; Text = 'Architecture: ARM64' }, @{ V = 2; A = 'x64'; Want = 'Met'; Text = 'Architecture: x64' }, @{ V = 3; A = 'ARM64'; Want = 'Met'; Text = 'Architecture: x86, x64' }, @{ V = 1; A = 'x64'; Want = 'Not met'; Text = 'Architecture: x86' }
+        @{ V = 64; A = 'x64'; Want = 'Not checked'; Text = 'Architecture: value 64, not known' }
+    ) { $r = Get-ArchRow $V $A; $r.Rule | Should -Be $Text; $r.Result | Should -Be $Want }
+}
+
+Describe 'R18-2 and 3 The whole life of a package decides about "Ready for production"' {
+    BeforeAll {
+        $script:SaveCopiedLogs = $true
+        $script:OkRun = @($Begin) + $Run + '[Win32App] lpExitCode 0' + $Found
+        $script:UnRun = @($Begin[0], $Found) + $Run + '[Win32App] lpExitCode 0' + $NotFoundNow
+        $script:Clean = [pscustomobject]@{ Checks = @([pscustomobject]@{ Level = 'Good'; Text = 'Clean uninstallation: nothing that the recorded installation had brought is left.' }) }
+        $script:Dirty = [pscustomobject]@{ Checks = @([pscustomobject]@{ Level = 'Warn'; Text = 'Left behind: 3 files, 0 registry keys and 0 system settings that the installation had brought.' }) }
+        $script:NotCompared = [pscustomobject]@{ Checks = @([pscustomobject]@{ Level = 'Info'; Text = 'What was left behind is not known, because the tool has not recorded the installation of this app.' }) }
+        Mock Select-MainProgram { $null }; Mock Get-EscalationRisk { }; Mock Get-ChangeSummary { [pscustomobject]@{ Binaries = @() } }
+        Mock Get-PackageAdvice { if ($Record.Action -eq 'Uninstall') { $script:UnAdvice } else { [pscustomobject]@{ Checks = @() } } }
+        Mock Get-SignatureCheck { [pscustomobject]@{ Total = 3; Read = 3; Unsigned = $script:Unsigned; Invalid = @(); NotRead = @() } }
+        Mock Get-AppStartCheck { New-CheckItem 'App starts' 'Passed' -Text 'reader.exe runs now, and no crash or block event names it.' }
+        function Invoke-Run {
+            # One test run of a package without any fault, on a live device, saved in the test record like the tool does it.
+            param([ValidateSet('Install', 'Uninstall')][string]$Do, [string]$At, [int]$Rev = 1, [string]$Id = $AppA, [switch]$Fails)
+            $p = New-FakePolicy -Id $Id -Intent $(if ($Do -eq 'Uninstall') { 4 } else { 3 }); $p.Version = $Rev
+            $p.InstallCommandLine = 'msiexec /i "ContosoReader.msi" /qn /norestart /l*v "C:\Windows\Logs\Software\r.log"'
+            $s = @(if ($Do -eq 'Uninstall') { $UnRun } else { $OkRun }); if ($Fails) { $s = @($s[0..($s.Count - 2)] | ForEach-Object { $_ -replace 'lpExitCode 0', 'lpExitCode 1603' }) + $Failed }
+            $s = @($s | ForEach-Object { $_.Replace('{A}', $Id) }); $an = Get-Case $s $p @{} ([datetime]$At)
+            $an.Live = $true; $an.Changes = [pscustomobject]@{ Action = $Do; Items = @(); Start = [datetime]$At }
+            foreach ($r in $an.Rules) { $r.Hint = ''; $r.Result = if ($Do -eq 'Uninstall') { 'No match' } else { 'Match' } }
+            $an.Check = Get-PackageCheck $an; [void](Save-TestResult $an); $an
+        }
+        function Get-Area { param($An, [string]$Area) , @($An.Check.Items | Where-Object { $_.Area -eq $Area }) }
+    }
+    BeforeEach { $script:UnAdvice = $Clean; $script:Unsigned = @(); $f = Join-Path $TestDrive "r18$([guid]::NewGuid())\test.db"; (Initialize-Database $f @()).Ok | Should -BeTrue }
+    AfterAll { $script:DbPath = $null; $script:SaveCopiedLogs = $false }
+    It 'says "Ready for production" after install, clean uninstall and reinstall, and not one step earlier' {
+        (Invoke-Run Install '2026-12-09 09:00:00').Check.Answer | Should -Be 'Ready with remarks'
+        $u = Invoke-Run Uninstall '2026-12-09 10:00:00'; $u.Check.Answer | Should -Be 'Ready with remarks'; (Get-Area $u 'Lifecycle')[0].Text | Should -Match 'reinstall'
+        $r = Invoke-Run Install '2026-12-09 11:00:00'; $r.Check.Why | Should -Be 'No serious finding, and the important checks ran.'; $r.Check.Answer | Should -Be 'Ready for production'
+        (Invoke-Run Uninstall '2026-12-09 12:00:00').Check.Answer | Should -Be 'Ready for production' -Because 'the signatures of the install run are in the test record'
+    }
+    It 'says that a recorded uninstall was clean, not that it was never recorded' {
+        $u = Invoke-Run Uninstall '2026-12-09 10:00:00'; $l = Get-Area $u 'Left behind after uninstall'; $l.Count | Should -Be 1; $l[0].Status | Should -Be 'Passed'
+    }
+    It 'does not call an uninstall clean when the installation was never recorded' {
+        $script:UnAdvice = $NotCompared; $u = Invoke-Run Uninstall '2026-12-09 10:00:00'; (Get-Area $u 'Left behind after uninstall')[0].Status | Should -Be 'Not checked'
+    }
+    It 'shows what the uninstall left behind also in the later install run' {
+        [void](Invoke-Run Install '2026-12-09 09:00:00'); $script:UnAdvice = $Dirty; [void](Invoke-Run Uninstall '2026-12-09 10:00:00')
+        $r = Invoke-Run Install '2026-12-09 11:00:00'; $r.Check.Answer | Should -Be 'Ready with remarks'; (Get-Area $r 'Left behind after uninstall')[0].Evidence | Should -Match '2026-12-09 10:00'
+    }
+    It 'drops an old finding when the uninstall was tested again and is clean now' {
+        [void](Invoke-Run Install '2026-12-09 09:00:00'); $script:UnAdvice = $Dirty; [void](Invoke-Run Uninstall '2026-12-09 10:00:00'); [void](Invoke-Run Install '2026-12-09 11:00:00')
+        $script:UnAdvice = $Clean; [void](Invoke-Run Uninstall '2026-12-09 12:00:00'); (Invoke-Run Install '2026-12-09 13:00:00').Check.Answer | Should -Be 'Ready for production'
+    }
+    It 'shows a finding of the install run also in the uninstall run' {
+        [void](Invoke-Run Install '2026-12-09 08:00:00'); [void](Invoke-Run Uninstall '2026-12-09 09:00:00'); $script:Unsigned = @('C:\Program Files\Contoso\x.dll'); [void](Invoke-Run Install '2026-12-09 10:00:00')
+        (Get-Area (Invoke-Run Uninstall '2026-12-09 11:00:00') 'Signatures')[0].Text | Should -Match 'without a signature'
+    }
+    It 'does not count tests of an older revision' {
+        [void](Invoke-Run Install '2026-12-09 09:00:00'); [void](Invoke-Run Uninstall '2026-12-09 10:00:00'); [void](Invoke-Run Install '2026-12-09 11:00:00')
+        $r = Invoke-Run Install '2026-12-09 12:00:00' -Rev 2; $l = Get-Area $r 'Lifecycle'; $l[0].Status | Should -Be 'Not checked'; $l[0].Text | Should -Match 'a successful uninstall.*another revision'
+    }
+    It 'does not count tests of another app ID with the same name' {
+        [void](Invoke-Run Install '2026-12-09 09:00:00' -Id $AppB); [void](Invoke-Run Uninstall '2026-12-09 10:00:00' -Id $AppB)
+        (Get-Area (Invoke-Run Install '2026-12-09 11:00:00') 'Lifecycle')[0].Status | Should -Be 'Not checked'
+    }
+    It 'does not count a successful uninstall when a newer one failed' {
+        [void](Invoke-Run Install '2026-12-09 09:00:00'); [void](Invoke-Run Uninstall '2026-12-09 10:00:00'); [void](Invoke-Run Install '2026-12-09 11:00:00'); (Invoke-Run Uninstall '2026-12-09 12:00:00' -Fails).Check.Answer | Should -Be 'Not ready'
+        $r = Invoke-Run Install '2026-12-09 13:00:00'; $r.Check.Answer | Should -Be 'Ready with remarks'; (Get-Area $r 'Lifecycle')[0].Text | Should -Match 'the last one failed'
+    }
+    It 'judges an uninstall by a dependency or supersedence as an uninstall' {
+        $s = @('[Win32App][V3Processor] Processing subgraph with app ids: {A}', $Found,
+            '[Win32App][ActionProcessor] App with id: {A}, targeted intent: RequiredInstall, and enforceability: Enforceable has projected enforcement classification: InstalledOrNotInstalled with desired state: NotPresent. Current state is:',
+            '[Win32App][GRSManager] Reset GRS value for app: {A} and user: 00000000-0000-0000-0000-000000000000.', '[Win32App] ===Step=== Execute retry 0', '+20', '[Win32App] lpExitCode 0', $NotFoundNow, '[Win32App][ExecutionActionHandler] Handler completed with action status: Success.')
+        $an = Get-Case $s; $an.Verdict.Headline | Should -Be 'App was removed'; foreach ($r in $an.Rules) { $r.Result = 'No match'; $r.Hint = '' }
+        $c = Get-PackageCheck $an; $c.Answer | Should -Not -Be 'Not ready'; @($c.Items | Where-Object { $_.Text -like 'The rule does not match what was installed*' }).Count | Should -Be 0
+    }
+    It 'keeps the more complete package check when a run is analysed again' {
+        $an = Invoke-Run Install '2026-12-09 09:00:00'; $sig = { (@(ConvertFrom-JsonList (@(Get-TestRecord)[0].CheckTable)) | Where-Object { $_.Area -like 'Signatures*' }).Status }
+        $key = "$AppA|$($an.Verdict.From.ToString('yyyy-MM-dd HH:mm:ss'))"; Invoke-Db { param($sql) & $sql 'UPDATE TestRun SET CheckTable = ? WHERE AttemptKey = ?' '[{"Area":"Signatures and files","Status":"Not checked"},{"Area":"App starts","Status":"Not checked"},{"Area":"a","Status":"Not checked"},{"Area":"b","Status":"Not checked"}]' $key } | Out-Null
+        [void](Save-TestResult $an); & $sig | Should -Be 'Passed'
+        $an.Check.Items = @(1..9 | ForEach-Object { New-CheckItem "x$_" 'Not checked' -Text 'x' }); [void](Save-TestResult $an); & $sig | Should -Be 'Passed'
+    }
+}
+
+Describe 'R18-4 A block counts only for a file of this app' {
+    BeforeAll {
+        function Get-BlockEvent { param([string]$Message, [string]$Name = 'Contoso Reader 1.0', [string]$Setup = 'ContosoReader.msi')
+            $script:BlockText = $Message; Mock Get-WinEvent { if ($FilterHashtable.Id -contains 8004) { [pscustomobject]@{ LogName = 'x'; RecordId = 1; TimeCreated = [datetime]'2026-12-10 10:01:00'; Id = 8004; LevelDisplayName = 'Error'; ProviderName = 'AppLocker'; Properties = @(); Message = $script:BlockText } } else { Write-Error -Message 'No events were found.' -ErrorId 'NoMatchingEventsFound' -ErrorAction Stop } }
+            $p = New-FakePolicy -Name $Name -Setup $Setup; @((Get-RelatedEvent (New-AppState $p) ([datetime]'2026-12-10 10:00:00') ([datetime]'2026-12-10 10:05:00')).Events)[0] }
+    }
+    It '<Why>: <Want>' -ForEach @(
+        @{ Why = 'own package folder'; Want = $true; Msg = '%WINDIR%\IMECACHE\11111111-AAAA-4AAA-8AAA-111111111111_1\FILES\X.EXE was prevented from running.'; Name = 'Contoso Reader 1.0'; Setup = 'setup.exe' }
+        @{ Why = 'own setup file'; Want = $true; Msg = '%OSDRIVE%\TEMP\CONTOSOREADER.MSI was prevented from running.'; Name = 'Contoso Reader 1.0'; Setup = 'ContosoReader.msi' }
+        @{ Why = 'another program of the vendor'; Want = $false; Msg = '%PROGRAMFILES%\CONTOSO\UPDATER\UPDATE.EXE was prevented from running.'; Name = 'Contoso Reader'; Setup = 'ContosoReader.msi' }
+        @{ Why = 'a program with nearly the same name'; Want = $false; Msg = '%PROGRAMFILES%\CONTOSO\READER CLOUD SYNC\SYNC.EXE was prevented from running.'; Name = 'Contoso Reader 1.0'; Setup = 'ContosoReader.msi' }
+        @{ Why = 'a setup.exe in another folder'; Want = $false; Msg = '%OSDRIVE%\USERS\X\DOWNLOADS\SETUP.EXE was prevented from running.'; Name = 'Contoso Reader 1.0'; Setup = 'setup.exe' }
+        @{ Why = 'the package folder of another app'; Want = $false; Msg = '%WINDIR%\IMECACHE\22222222-BBBB-4BBB-8BBB-222222222222_1\CONTOSOREADER.MSI was prevented from running.'; Name = 'Contoso Reader 1.0'; Setup = 'ContosoReader.msi' }
+    ) { (Get-BlockEvent $Msg $Name $Setup).Related | Should -Be $Want }
+    It 'counts a block of a file that this attempt wrote' {
+        $st = New-AppState (New-FakePolicy); $m = '%PROGRAMFILES%\CONTOSO\UPDATER\UPDATE.EXE was prevented from running.'
+        Test-OwnBlock $m $st | Should -BeFalse; Test-OwnBlock $m $st @('C:\Program Files\Contoso\Updater\update.exe') | Should -BeTrue; Test-OwnBlock $m $st @('C:\Program Files\Fabrikam\update.exe') | Should -BeFalse
+    }
+    It 'counts a program of the install command, but never msiexec or a missing app ID' {
+        $p = New-FakePolicy -Setup ''; $p.InstallCommandLine = 'msiexec.exe /i "x.msi" && contoso-post.exe /S'; $st = New-AppState $p
+        Test-OwnBlock '%WINDIR%\CCMCACHE\A\CONTOSO-POST.EXE was prevented from running.' $st | Should -BeTrue; Test-OwnBlock '%SYSTEM32%\MSIEXEC.EXE was prevented from running.' $st | Should -BeFalse
+        Test-OwnBlock '%PROGRAMFILES%\FABRIKAM\F.EXE was prevented from running.' ([pscustomobject]@{ Id = ''; Policy = [pscustomobject]@{ SetUpFilePath = ''; DetectionRule = ''; InstallCommandLine = '' } }) | Should -BeFalse
+    }
+    It 'names the block of another program, but not as the cause' {
+        $script:Ev = { param($Text, $Rel) [pscustomobject]@{ Time = [datetime]'2026-12-10 10:00:30'; Log = 'AppLocker'; Id = 8004; Level = 'Error'; Provider = 'AppLocker'; Data = @(); Message = $Text; Related = $Rel; Block = $true; Audit = $false } }
+        Mock Get-PackageEvent { & $script:Ev '%PROGRAMFILES%\CONTOSO\UPDATER\UPDATE.EXE was prevented from running.' $false }
+        $an = Get-Case $Fail1603; $an.Verdict.Headline | Should -Not -Match 'blocked'; ($an.Verdict.Why -join ' ') | Should -Match 'another program at the same time.*low certainty'; (Get-SolutionCertainty $an @() @() @()).Level | Should -Not -Be 'high'
+    }
+}
+
+Describe 'R18-5 Copied logs: the window and the console use the same "now"' {
+    It 'takes the last line of all logs, not the last line of the app' {
+        $d = Join-Path $TestDrive 'r18now'; $o = New-FakeLog $d (@($Begin) + $Run[0..3]); [void](New-FakeLog $d @('[Win32App] Something about {B}') -Start $o.AddHours(5) -NoPolicy)
+        $s = New-Session $d 30; $st = Get-AppState $s $AppA; Get-SessionNow $s $st | Should -Be $s.LastTime; $s.LastTime | Should -BeGreaterThan $st.LastEntry.AddHours(4)
+        (Get-LiveDetail ([pscustomobject]@{ Rows = @{}; Session = $s }) $AppA.ToLowerInvariant()).Headline | Should -Match 'did not finish'
+    }
+    It 'uses the clock on a live device' { (Get-SessionNow ([pscustomobject]@{ Live = $true; LastTime = [datetime]'2026-01-01' }) $null) | Should -BeGreaterThan (Get-Date).AddMinutes(-1) }
+}
+
+Describe 'R18-6 The verdict of the tool is not a fact for the AI' {
+    It 'gives the verdict as context without a number' {
+        $an = Get-Case $Fail1603; $p = New-AiPrompt $an @(); $facts = @($p -split "`r?`n" | Where-Object { $_ -match '^E\d+:' }) -join "`n"
+        $facts | Should -Not -Match 'Result: FAILED'; $facts | Should -Match '1603'
+        $p | Should -Match '(?m)^- .*Result: FAILED'; $p | Should -Match 'not a fact'
+    }
+    It 'does not accept the verdict as evidence for a cause' {
+        $an = Get-Case $Fail1603; $p = New-AiPrompt $an @()
+        $r = ConvertFrom-AiAnswer "FAILURE: The installation returned 1603 [E1]`nCAUSE: A locked driver file stopped the vendor service [the tool]`nSTEP 1: Close the vendor service before the installation [E1]`nCERTAINTY: high, the tool says so" $p @() $an.Verdict 'high'
+        $r.Certainty | Should -Not -Be 'high'
+        $id = [regex]::Match($p, '(?m)^(E\d+): Ruled out by the tool').Groups[1].Value; $id | Should -Not -BeNullOrEmpty
+        $r = ConvertFrom-AiAnswer "FAILURE: The installation returned 1603 [E1]`nCAUSE: A locked driver file stopped the vendor service [$id]`nNOT THE CAUSE: The download worked [$id]`nSTEP 1: Close the vendor service before the installation [E1]`nCERTAINTY: high, the fact says so" $p @() $an.Verdict 'high'
+        $r.Certainty | Should -Be 'low'; $r.NotCauseRefs | Should -Be $id; "$($r.Warnings)" | Should -Match 'conclusion of the tool'
+    }
+}
+
+Describe 'R18-7 The next test runs the real command of the app' {
+    BeforeAll { function Get-TestLine { param([string]$Cmd, [string[]]$Steps = $Fail1603, [int]$Intent = 3, [string]$Un = '', [string]$Setup = 'ContosoReader.msi') $p = New-FakePolicy -Intent $Intent -Setup $Setup; $p.InstallCommandLine = $Cmd; if ($Un) { $p.UninstallCommandLine = $Un }; (@((Get-NextTest (Get-Case $Steps $p)).Tests) | ForEach-Object { $_.Command }) -join ' || ' } }
+    It 'keeps transforms and properties of an MSI and adds a log' { Get-TestLine 'msiexec /i "ContosoReader.msi" TRANSFORMS=company.mst MODE=2 /qn' | Should -Match '^psexec\.exe -s -i msiexec\.exe /i "ContosoReader\.msi" TRANSFORMS=company\.mst MODE=2 /qn /l\*v "C:\\Windows\\Logs\\Software\\Contoso_Reader_1\.0\.log"' }
+    It 'keeps the log that the command already writes' { $c = Get-TestLine 'msiexec /i "ContosoReader.msi" /qn /l*v "C:\Logs\own.log"'; $c | Should -Match 'own\.log'; $c | Should -Not -Match 'Logs\\Software' }
+    It 'removes Sysnative, which a 64-bit psexec does not find' { Get-TestLine '"%SystemRoot%\Sysnative\msiexec.exe" /i "ContosoReader.msi" /qn' | Should -Match '^psexec\.exe -s -i msiexec\.exe /i' }
+    It 'uses the uninstall command after a failed uninstall' {
+        $s = @($Begin[0], $Found) + $Run + '[Win32App] lpExitCode 1603' + $Failed; Get-TestLine 'msiexec /i "ContosoReader.msi" /qn' $s 4 'msiexec /x {11111111-2222-4333-8444-555555555555} /qn' | Should -Match 'msiexec\.exe /x \{11111111-2222-4333-8444-555555555555\} /qn /l\*v' }
+    It 'never shows a password' { $c = Get-TestLine 'msiexec /i "ContosoReader.msi" LICENSEKEY=ABCD-1234 /qn'; $c | Should -Not -Match 'ABCD'; $c | Should -Match '<SECRET>' }
+    It 'keeps the own switches of a PSADT command and only opens its window' { $c = Get-TestLine 'Deploy-Application.exe -DeploymentType Install -DeployMode Silent -AllowRebootPassThru' -Setup 'Deploy-Application.exe'; $c | Should -Match 'psexec\.exe -s -i Deploy-Application\.exe -DeploymentType Install -DeployMode Interactive -AllowRebootPassThru' }
+    It 'works when the command is not in the logs' { Get-TestLine '' | Should -Match 'msiexec\.exe /i "ContosoReader\.msi" /qn /l\*v' }
+}

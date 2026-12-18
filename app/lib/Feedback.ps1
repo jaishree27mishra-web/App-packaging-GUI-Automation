@@ -3,15 +3,15 @@
 # So no mail password is needed, and the user sees every word before it leaves the computer.
 
 $script:FeedbackTo = 'jaishree-singh@hcl.com'
-$script:ToolVersion = '2.0'
+$script:ToolVersion = '2.2'
 
 function Get-FeedbackMail {
     # Subject and text of the mail. Only facts about the tool and Windows, no app names, logs, computer or user names.
     param([string]$Kind, [string]$Text)
     $t = $Text.Trim(); if ($t.Length -gt 1200) { $t = $t.Substring(0, 1200) + '...' }
     $os = [Environment]::OSVersion.Version
-    [pscustomobject]@{ To = $script:FeedbackTo; Subject = "Intune App Watch feedback: $Kind"
-        Body = "$t`r`n`r`n--`r`nIntune App Watch $script:ToolVersion, Windows build $($os.Build), PowerShell $($PSVersionTable.PSVersion.Major).$($PSVersionTable.PSVersion.Minor), administrator: $(if (Test-Admin) { 'yes' } else { 'no' })" }
+    [pscustomobject]@{ To = $script:FeedbackTo; Subject = "$script:ToolName feedback: $Kind"
+        Body = "$t`r`n`r`n--`r`n$script:ToolName $script:ToolVersion, Windows build $($os.Build), PowerShell $($PSVersionTable.PSVersion.Major).$($PSVersionTable.PSVersion.Minor), administrator: $(if (Test-Admin) { 'yes' } else { 'no' })" }
 }
 
 function ConvertTo-MailLink {

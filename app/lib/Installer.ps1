@@ -135,7 +135,7 @@ function Get-SessionTime {
     param([string]$Text)
     $head = $Text.Substring(0, [math]::Min(2000, $Text.Length)); $out = [datetime]::MinValue
     $m = $script:EntryRx.Match($head); if ($m.Success) { return (ConvertTo-LogTime $m.Groups['d'].Value $m.Groups['t'].Value) }
-    if ($head -match '(?i)logging started:\s*(\S+)\s+(\d{1,2}:\d{2}:\d{2})') {
+    if ($head -match '(?i)(?:logging started|Protokollierung gestartet):\s*(\S+)\s+(\d{1,2}:\d{2}:\d{2})') {
         foreach ($f in 'M/d/yyyy', 'd.M.yyyy', 'dd/MM/yyyy', 'yyyy-MM-dd') { if ([datetime]::TryParseExact("$($Matches[1]) $($Matches[2])", "$f H:mm:ss", $script:Inv, 'None', [ref]$out)) { return $out } }
     }
     if ($head -match '(?m)^\[(\d{2}-\d{2}-\d{4} \d{2}:\d{2}:\d{2})' -and [datetime]::TryParseExact($Matches[1], 'MM-dd-yyyy HH:mm:ss', $script:Inv, 'None', [ref]$out)) { return $out }
@@ -145,7 +145,7 @@ function Get-SessionTime {
 function Select-InstallerSession {
     # Appended MSI and PSADT logs hold many runs. Split at "=== Logging started" or the toolkit start line and keep the run inside the attempt time.
     param([string]$Text, $From, $To)
-    $rx = '(?im)^[^\r\n]*?(=== (Verbose )?logging started|\]\s*(setup|install|uninstall|repair|installation|uninstallation) started\b)'
+    $rx = '(?im)^[^\r\n]*?(=== (Verbose |Ausf\S{1,2}hrliche )?(logging started|Protokollierung gestartet)|\]\s*(setup|install|uninstall|repair|installation|uninstallation) started\b)'
     $at = @([regex]::Matches($Text, $rx) | ForEach-Object { $_.Index })
     if ($at.Count -lt 2) { return [pscustomobject]@{ Text = $Text; Note = '' } }
     if ($at[0] -gt 0 -and $Text.Substring(0, $at[0]).Trim().Length -lt 40) { $at[0] = 0 } elseif ($at[0] -gt 0) { $at = @(0) + $at }
@@ -315,6 +315,16 @@ function Set-ScriptRuleResult {
 #endregion
 #region general help
 
+function Get-RealCommand {
+    # The install or uninstall command of the app as it is in Intune, with its own properties and transforms, ready for psexec. Secrets are masked.
+    param($State)
+    $a = if ($State.Attempts.Count) { $State.Attempts[$State.Attempts.Count - 1] } else { $null }
+    $un = [int]$State.Intent -eq 4 -or ($a -and $a.Action -eq 'Uninstall')
+    $c = (Hide-Secret "$(if ($un) { $State.Policy.UninstallCommandLine } else { $State.Policy.InstallCommandLine })").Trim()
+    # Sysnative exists only for 32-bit processes such as the Intune agent. psexec -s starts a 64-bit process, which finds these programs without a path.
+    return ($c -replace '(?i)(?:%SystemRoot%|%windir%|[A-Z]:\\Windows)\\(?:Sysnative|System32)\\(?:WindowsPowerShell\\v1\.0\\)?', '')
+}
+
 function Get-NextTest {
     # Never ends with "unknown": what is proven, what is excluded, and the next test.
     param($Analysis)
@@ -337,7 +347,7 @@ function Get-NextTest {
     if ($an.Live -and -not $gap.Count -and -not @($an.Events | Where-Object { $_.Block }).Count) { $excl.Add('A block by App Control for Business or AppLocker: no block event in the checked time.') }
     if ($an.Suspect -and -not $an.Suspect.Named) { $excl.Add('A missing file named in a log: no log or event names one.') }
     $name = (($st.Name -replace '[^\w\.\-]+', '_').Trim('_')); if (-not $name) { $name = 'app' }
-    $setup = [IO.Path]::GetFileName("$($st.Policy.SetUpFilePath)")
+    $setup = [IO.Path]::GetFileName("$($st.Policy.SetUpFilePath)"); $real = Get-RealCommand $st; $hint = if ($real -match '<SECRET>') { ' Put the real value in place of <SECRET>.' } else { '' }
     switch ($v.Stage) {
         'Download' { & $test 'Check Delivery Optimization and the proxy on this device.' 'Get-DeliveryOptimizationStatus'; & $test 'Check that the device can reach the Intune content service. Ask the network team about the proxy and firewall for *.manage.microsoft.com and the Delivery Optimization ports.' }
         'Detection' { & $test 'Compare the detection rule with what the installer really wrote: open the Changes tab and click Search now.'; & $test 'Check that the install command waits until the real setup has ended (Start-Process -Wait). Some setups start a second process and return at once.' }
@@ -353,11 +363,18 @@ function Get-NextTest {
         'Requirements' { & $test 'Compare each requirement rule of the app with this device: architecture, Windows version, disk space, and the output of a requirement script.' }
         default {
             switch ($type.Key) {
-                'MSI' { & $test 'Run the MSI as SYSTEM with a verbose log, then search the log for "Return value 3". The lines before it name the cause.' "psexec.exe -s -i msiexec.exe /i `"$(if ($setup) { $setup } else { '<file>.msi' })`" /qn /l*v `"C:\Windows\Logs\Software\$name.log`"" }
-                'PSADT' { & $test 'Open the toolkit log in C:\Windows\Logs\Software and read the lines before the first error. The tab shows them when the log is found.'; & $test 'Run the toolkit as SYSTEM in interactive mode to see what it shows.' "psexec.exe -s -i `"$(if ($st.Policy.InstallCommandLine -match '(?i)invoke-appdeploytoolkit') { 'Invoke-AppDeployToolkit.exe' } else { 'Deploy-Application.exe' })`" -DeploymentType Install -DeployMode Interactive" }
+                'MSI' {
+                    $c = if (-not $real) { "msiexec.exe /i `"$(if ($setup) { $setup } else { '<file>.msi' })`" /qn" } else { $real -replace '(?i)^"?msiexec(\.exe)?"?(?=\s)', 'msiexec.exe' }
+                    if ($c -like 'msiexec.exe *' -and $c -notmatch '(?i)\s[/-](l[a-z*+!]*|log)\s') { $c += " /l*v `"C:\Windows\Logs\Software\$name.log`"" }
+                    & $test "Run the command of the app as SYSTEM in the package folder, with a verbose log. Then search the log for `"Return value 3`". The lines before it name the cause.$hint" "psexec.exe -s -i $c"
+                }
+                'PSADT' { & $test 'Open the toolkit log in C:\Windows\Logs\Software and read the lines before the first error. The tab shows them when the log is found.'; 
+                    $c = if ($real -notmatch '(?i)deploy-application|invoke-appdeploytoolkit') { 'Deploy-Application.exe -DeploymentType Install -DeployMode Interactive' } elseif ($real -match '(?i)-DeployMode\s') { $real -replace '(?i)(-DeployMode\s+[''"]?)\w+', '${1}Interactive' } elseif ($real -match '(?i)\s-c(ommand)?\s') { $real } else { "$real -DeployMode Interactive" }
+                    & $test "Run the command of the app as SYSTEM in the package folder, in interactive mode, to see what it shows.$hint" "psexec.exe -s -i $c"
+                }
                 'Store' { & $test 'Test the same package with WinGet on this device.' "winget install --id $(if (Get-StoreId $st.Policy) { Get-StoreId $st.Policy } else { '<package id>' }) --source msstore --accept-package-agreements" }
                 'MSIX' { & $test 'Read the reason in the event log of Windows for app packages.' "Get-WinEvent -LogName 'Microsoft-Windows-AppXDeploymentServer/Operational' -MaxEvents 30 | Where-Object LevelDisplayName -eq 'Error' | Format-List TimeCreated, Id, Message" }
-                default { & $test "Run the install command as SYSTEM and watch for a window or a question. $($type.Name): $($type.LogSwitch)" "psexec.exe -s -i cmd.exe   (then run: $(Hide-Secret "$($st.Policy.InstallCommandLine)"))" }
+                default { & $test "Run the command of the app as SYSTEM and watch for a window or a question. $($type.Name): $($type.LogSwitch)$hint" "psexec.exe -s -i cmd.exe   (then run: $real)" }
             }
             & $test 'Record the installation with Process Monitor (Sysinternals) and filter on Result "ACCESS DENIED" and "NAME NOT FOUND" near the end.'
         }

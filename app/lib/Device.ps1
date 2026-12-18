@@ -35,7 +35,8 @@ function Get-PendingRestart {
     return $r.ToArray()
 }
 
-$script:ArchFlags = @(@(1, 'x86'), @(2, 'x64'), @(4, 'ARM'), @(16, 'ARM64'))
+# RequiredOSArchitecture: 1 and 2 are the old values. 16 and 32 come from "allowed architectures": AppWorkload.log writes "RequiredOSArchitecture: 48 ... AllowedArchitectures: Arm64, X64".
+$script:ArchFlags = @(@(1, 'x86'), @(2, 'x64'), @(32, 'x64'), @(4, 'ARM'), @(16, 'ARM64'))
 
 function Get-DeviceFacts {
     # Read-only values of this device for the requirement rules.
@@ -58,7 +59,11 @@ function Get-RequirementCheck {
         foreach ($p in $r.PSObject.Properties) {
             $n = $p.Name; $x = $p.Value; if ($null -eq $x -or "$x" -in '', '0', 'False') { continue }
             switch -Regex ($n) {
-                'Architecture' { $names = @($script:ArchFlags | Where-Object { [int]$x -band $_[0] } | ForEach-Object { $_[1] }); & $row "Architecture: $($names -join ', ')" $Facts.Arch $(if ($Facts) { $names -contains $Facts.Arch }) }
+                'Architecture' {
+                    $names = @($script:ArchFlags | Where-Object { [int]$x -band $_[0] } | ForEach-Object { $_[1] } | Select-Object -Unique)
+                    # Intune does not check 3 (x86 and x64) at all. A value that is not known is never "not met".
+                    & $row "Architecture: $(if ($names.Count) { $names -join ', ' } else { "value $x, not known" })" $Facts.Arch $(if ([int]$x -eq 3) { $true } elseif ($Facts -and $names.Count) { $names -contains $Facts.Arch })
+                }
                 'Build|OSVersion|Windows' { $min = & $ver $x; & $row "Windows $x or newer" $Facts.Build $(if ($Facts -and $min -and $Facts.Build) { (& $ver $Facts.Build) -ge $min }) }
                 'DiskSpace' { & $row "Free disk space: $x MB" $(if ($Facts) { "$($Facts.FreeMB) MB" }) $(if ($Facts -and $null -ne $Facts.FreeMB) { $Facts.FreeMB -ge [double]$x }) }
                 'Memory' { & $row "Memory: $x MB" $(if ($Facts) { "$($Facts.MemoryMB) MB" }) $(if ($Facts -and $null -ne $Facts.MemoryMB) { $Facts.MemoryMB -ge [double]$x }) }
@@ -86,7 +91,8 @@ function Get-ImeRegistryState {
     param([string]$AppId, [string]$Hive = 'LocalMachine', [string]$Root = 'SOFTWARE\Microsoft\IntuneManagementExtension\Win32Apps')
     $out = [System.Collections.Generic.List[object]]::new()
     $base = Open-RegKey $Hive $Root
-    if (-not $base) { return }
+    # Only administrators may read this key. The background recorder has a copy for the others.
+    if (-not $base) { return Get-SavedIntuneStatus $AppId }
     foreach ($user in $base.GetSubKeyNames()) {
         if ($user -notmatch '^[0-9a-fA-F-]{36}$') { continue }
         $uk = $base.OpenSubKey($user); if (-not $uk) { continue }
@@ -151,8 +157,12 @@ function Compare-RuleValue {
         $fix = { param($s) $p = @(("$s" -replace '[^\d\.].*$', '').Trim('.') -split '\.' | Where-Object { $_ -ne '' }); while ($p.Count -lt 4) { $p += '0' }; ($p[0..3] -join '.') }
         if ([version]::TryParse((& $fix $Actual), [ref]$va) -and [version]::TryParse((& $fix $Expected), [ref]$ve)) { $c = $va.CompareTo($ve) }
     }
-    elseif ($Kind -eq 'number') { $na = 0.0; $ne = 0.0; if ([double]::TryParse("$Actual", [ref]$na) -and [double]::TryParse("$Expected", [ref]$ne)) { $c = $na.CompareTo($ne) } }
-    elseif ($Kind -eq 'date') { $da = [datetime]::MinValue; $de = [datetime]::MinValue; if ([datetime]::TryParse("$Actual", [ref]$da) -and [datetime]::TryParse("$Expected", [ref]$de)) { $c = $da.CompareTo($de) } }
+    elseif ($Kind -eq 'number') { $na = 0.0; $ne = 0.0; if ([double]::TryParse("$Actual", 'Float', [Globalization.CultureInfo]::InvariantCulture, [ref]$na) -and [double]::TryParse("$Expected", 'Float', [Globalization.CultureInfo]::InvariantCulture, [ref]$ne)) { $c = $na.CompareTo($ne) } }
+    elseif ($Kind -eq 'date') {
+        # A date of the device is compared as a date, never as a text: on a German Windows a text like 12/18/2026 would be read as day 12 of month 18.
+        $toDate = { param($v) if ($v -is [datetime]) { return $v }; $d = [datetime]::MinValue; foreach ($cu in [Globalization.CultureInfo]::InvariantCulture, [Globalization.CultureInfo]::CurrentCulture) { if ([datetime]::TryParse("$v", $cu, 'None', [ref]$d)) { return $d } } }
+        $da = & $toDate $Actual; $de = & $toDate $Expected; if ($null -ne $da -and $null -ne $de) { $c = $da.CompareTo($de) }
+    }
     if ($null -eq $c) { $c = [string]::Compare("$Actual", "$Expected", $true) }
     switch ($Operator) { 1 { $c -eq 0 } 2 { $c -ne 0 } 4 { $c -gt 0 } 5 { $c -ge 0 } 8 { $c -lt 0 } 9 { $c -le 0 } default { $true } }
 }
@@ -290,17 +300,19 @@ function Get-MsiFinding {
         for ($i = [math]::Max(0, $at - 40); $i -le $at; $i++) {
             $l = $lines[$i].Trim()
             if ($l -match '(?i)\brollback\b|Executing op: Rollback') { continue }
-            if ($l -match '(?i)\bError (\d{4,5})\b|actual error code (-?\d+)|Return value 3|R.ckgabewert 3|Note: 1: (1[3-9]\d\d|2\d\d\d) |exception|access is denied|cannot|could not|failed') {
-                if ($l -match '(?i)(?<!actual )\bError (\d{4,5})\b' -and -not $out.Code) { $out.Code = [int]$Matches[1] }
+            if ($l -match '(?i)\b(Error|Fehler) (\d{4,5})\b|actual error code (-?\d+)|Return value 3|R.ckgabewert 3|Note: 1: (1[3-9]\d\d|2\d\d\d) |exception|access is denied|cannot|could not|failed') {
+                if ($l -match '(?i)(?<!actual )\b(?:Error|Fehler) (\d{4,5})\b' -and -not $out.Code) { $out.Code = [int]$Matches[1] }
                 $out.Lines.Add($l)
             }
         }
         while ($out.Lines.Count -gt 12) { $out.Lines.RemoveAt(0) }
     }
-    foreach ($l in $lines) { if ($l -match '(?i)Product: .* -- (Error \d+|.*fail|.*not)' -and $out.Lines.Count -lt 15) { $x = $l.Trim(); if (-not $out.Lines.Contains($x)) { $out.Lines.Add($x) }; if (-not $out.Code -and $l -match '-- Error (\d{4,5})') { $out.Code = [int]$Matches[1] } } }
+    foreach ($l in $lines) { if ($l -match '(?i)(Product|Produkt): .* -- (Error \d+|Fehler \d+|.*fail|.*not)' -and $out.Lines.Count -lt 15) { $x = $l.Trim(); if (-not $out.Lines.Contains($x)) { $out.Lines.Add($x) }; if (-not $out.Code -and $l -match '-- (?:Error|Fehler) (\d{4,5})') { $out.Code = [int]$Matches[1] } } }
+    # Some failures stop before any step returns 3: a product that is not installed (1605) or another installation that runs (1618). Their own sentence is the cause.
+    foreach ($l in $lines) { if ($l -match '(?i)only valid for products that are currently installed|another (installation|program) is (already )?(in progress|being installed)|execution mutex|_MSIExecute|nur f.r Produkte g.ltig|eine andere Installation' -and $out.Lines.Count -lt 15) { $x = $l.Trim(); if (-not $out.Lines.Contains($x)) { $out.Lines.Add($x) } } }
     # The action that failed, the custom action and its message say more than the error number.
     $act = ''; $ca = ''; $msg = ''
-    if ($at -ge 0 -and $lines[$at] -match '(?i)Action ended [\d:]+: (\S+?)\.\s') { $act = $Matches[1] }
+    if ($at -ge 0 -and $lines[$at] -match '(?i)(?:Action ended|Aktion beendet um) [\d:]+: (\S+?)\.\s') { $act = $Matches[1] }
     for ($i = [math]::Max(0, $at - 60); $at -ge 0 -and $i -le $at; $i++) {
         if ($lines[$i] -match '(?i)CustomAction (\S+) returned actual error code (-?\d+)') { $ca = "$($Matches[1]) returned $($Matches[2])" }
         if ($lines[$i] -match '(?i)\b(Error \d{4,5}\.\s.{10,})$' -and -not $msg) { $msg = $Matches[1].Trim() }
@@ -355,7 +367,7 @@ function Get-PackageLog {
         $inTime = $From -and $f.LastWriteTime -ge $From.AddMinutes(-2) -and (-not $To -or $f.LastWriteTime -le $To.AddMinutes(10))
         $score = Get-TokenScore $tokens $f.BaseName
         if (-not $inTime -and ($From -or $score -lt 0.6)) { continue }
-        $text = Read-SharedText $f.FullName 8MB
+        $text = Read-InstallerLog $f.FullName
         $linked = $score -ge 0.6 -or $text.IndexOf($State.Id, [StringComparison]::OrdinalIgnoreCase) -ge 0 -or ($setup -and -not $generic -and $text.IndexOf($setup, [StringComparison]::OrdinalIgnoreCase) -ge 0)
         if (-not $linked) { continue }
         $ses = Select-InstallerSession $text $From $To; $text = $ses.Text
@@ -397,6 +409,24 @@ $script:EventSources = @(
     @{ Log = 'System'; Label = 'System'; Provider = 'User32'; Id = 1074 }
 )
 
+$script:GenericSetup = '(?i)^(setup|install|deploy-application|invoke-appdeploytoolkit)\.\w+$'
+
+function Test-OwnBlock {
+    # Is the blocked file part of this app? Only its package folder or app ID, its setup file or command, its product code, or a file that this attempt wrote.
+    # The app name is not enough: it also fits other programs of the same vendor.
+    param([string]$Message, $State, [string[]]$Paths = @())
+    $has = { param([string]$k) [regex]::IsMatch($Message, '(?i)(?<![\w\-.])' + [regex]::Escape($k)) }
+    if ($State.Id -and (& $has "$($State.Id)")) { return $true }
+    if ($Message -match '(?i)IMECache\\') { return $false }
+    # The setup file of the package and the programs that the install command starts. A name like setup.exe fits every package, so it does not count.
+    $setup = @([IO.Path]::GetFileName("$($State.Policy.SetUpFilePath)")) + @([regex]::Matches("$($State.Policy.InstallCommandLine)", '(?i)[\w\-.]+\.(?:exe|msi|msix|ps1|cmd|bat|vbs)\b') | ForEach-Object { $_.Value })
+    foreach ($f in $setup) { if ($f -and $f -notmatch $script:GenericSetup -and $f -notmatch '(?i)^(msiexec|powershell|pwsh|cmd|cscript|wscript|reg|regsvr32|rundll32|winget|serviceui(_x64)?)\.exe$' -and (& $has $f)) { return $true } }
+    foreach ($m in [regex]::Matches("$($State.Policy.DetectionRule) $($State.Policy.InstallCommandLine)", '\{[0-9A-Fa-f-]{36}\}')) { if ($Message.IndexOf($m.Value, [StringComparison]::OrdinalIgnoreCase) -ge 0) { return $true } }
+    # AppLocker writes %PROGRAMFILES%\X\Y.EXE and App Control \Device\HarddiskVolume3\..., so the last folder and the file name are compared.
+    foreach ($p in $Paths) { $t = (@("$p" -split '\\') | Select-Object -Last 2) -join '\'; if ($t -match '\\' -and $Message.IndexOf("\$t", [StringComparison]::OrdinalIgnoreCase) -ge 0) { return $true } }
+    return $false
+}
+
 function Get-RelatedEvent {
     # Related = names the app, its product code, setup file or IME cache folder. The rest only happened at the same time.
     param($State, [datetime]$From, [datetime]$To)
@@ -428,8 +458,7 @@ function Get-RelatedEvent {
             $data = if ($e.ProviderName -in 'Application Popup', 'Application Error' -or $src.Log -like '*CodeIntegrity*') { @($e.Properties | ForEach-Object { "$($_.Value)" }) } else { @() }
             $rel = $false; foreach ($k in $keys) { if ($msg.IndexOf($k, [StringComparison]::OrdinalIgnoreCase) -ge 0) { $rel = $true; break } }
             if (-not $rel) { $rel = (Get-TokenScore $tokens $msg) -ge 0.5 }
-            # A block in the IMECache folder of another app is not about this app: only the own <AppId>_ folder counts.
-            if ($rel -and ($src.Block -or $src.Audit) -and $msg -match '(?i)IMECache\\' -and $State.Id -and $msg.IndexOf("$($State.Id)", [StringComparison]::OrdinalIgnoreCase) -lt 0) { $rel = $false }
+            if ($src.Block -or $src.Audit) { $rel = Test-OwnBlock $msg $State }
             $list.Add([pscustomobject]@{ Time = $e.TimeCreated; Log = $src.Label; Id = $e.Id; Level = "$($e.LevelDisplayName)"; Provider = "$($e.ProviderName)"; Data = $data; Message = $msg; Related = $rel; Block = [bool]$src.Block; Audit = [bool]$src.Audit })
         }
     }

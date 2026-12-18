@@ -119,6 +119,31 @@ function Get-EscalationRisk {
     }
 }
 
+function Get-LifeRun {
+    # The saved runs of exactly this app ID and revision, oldest first, with the run on the screen. Other revisions prove nothing for this package.
+    param($Analysis, [bool]$Uninstall, $Revision)
+    $st = $Analysis.State; $v = $Analysis.Verdict; $rev = "$($st.Policy.Version)"; $all = @(); $now = ''
+    try { $all = @(Get-TestRecord -App $st.Name | Where-Object { $_.Result -in 'SUCCESS', 'FAILED' }) } catch { $all = @() }
+    $own = @($all | Where-Object { $rev -and "$($_.AttemptKey)" -like "$($st.Id)|*" -and "$($_.Revision)" -eq $rev })
+    $runs = @($own | ForEach-Object { [pscustomobject]@{ Started = "$($_.Started)"; Action = "$($_.Action)"; Result = $_.Result; Computer = $_.Computer; Items = @(ConvertFrom-JsonList "$($_.CheckTable)") } })
+    if ($v.Tested -and $v.From -and $v.Status -in 'SUCCESS', 'FAILED' -and ($null -eq $Revision -or "$Revision" -eq $rev)) {
+        $now = $v.From.ToString('yyyy-MM-dd HH:mm:ss')
+        $runs = @($runs | Where-Object { $_.Started -ne $now }) + [pscustomobject]@{ Started = $now; Action = $(if ($Uninstall) { 'Uninstall' } else { 'Install' }); Result = $v.Status; Computer = $env:COMPUTERNAME; Items = @() }
+    }
+    [pscustomobject]@{ Runs = @($runs | Sort-Object Started); Other = $all.Count - $own.Count }
+}
+
+function Get-LifeGap {
+    # What is still missing in the life of the package: install, uninstall and reinstall of this revision. A newer failed run counts more than an older good one.
+    param([object[]]$Runs)
+    $good = @{}
+    foreach ($k in 'Install', 'Uninstall') {
+        $r = @($Runs | Where-Object { $_.Action -eq $k }); $good[$k] = @($r | Where-Object { $_.Result -eq 'SUCCESS' })
+        if (-not $good[$k].Count) { "a successful $($k.ToLowerInvariant())" } elseif ($r[$r.Count - 1].Result -ne 'SUCCESS') { "a successful $($k.ToLowerInvariant()) (the last one failed)" }
+    }
+    if ($good.Install.Count -and $good.Uninstall.Count -and $good.Install[$good.Install.Count - 1].Started -lt $good.Uninstall[0].Started) { 'a reinstall after the uninstall' }
+}
+
 function Get-PackageCheck {
     # Checks the Intune settings of one app: detection rule, commands, return codes, run context, relations, and what the installation brought.
     param($Analysis)
@@ -133,15 +158,20 @@ function Get-PackageCheck {
 
     # Last test
     $v = $an.Verdict
-    # An uninstall test (intent 4) is judged as an uninstall: no match of the rule is the expected result.
-    $un = [int]$an.State.Intent -eq 4
+    # An uninstall test (intent 4, or by a dependency or supersedence) is judged as an uninstall: no match of the rule is the expected result.
+    $lastA = if ($an.State.Attempts.Count) { $an.State.Attempts[$an.State.Attempts.Count - 1] } else { $null }
+    $un = [int]$an.State.Intent -eq 4 -or ($lastA -and $lastA.Action -eq 'Uninstall')
+    # One run never shows everything: an install run knows no leftovers, an uninstall run no signatures. The rest comes from the newest saved run of the other kind.
+    $life = Get-LifeRun $an $un $(if ($lastA -and $lastA.PSObject.Properties['Revision']) { $lastA.Revision })
+    $other = @($life.Runs | Where-Object { $_.Action -eq $(if ($un) { 'Install' } else { 'Uninstall' }) } | Select-Object -Last 1)
+    $old = @(if ($other.Count) { $other[0].Items | Where-Object { $_ -and $_.Area -and -not $_.PSObject.Properties['Saved'] } })
+    $carry = { param($i) $x = New-CheckItem $i.Area $i.Status $(if ($i.Severity -in 'High', 'Medium', 'Low') { $i.Severity } else { 'Info' }) $i.Text -Evidence "Saved $($other[0].Action.ToLowerInvariant()) run of $($other[0].Started) on $($other[0].Computer)"; $x | Add-Member -NotePropertyName Saved -NotePropertyValue $true; $list.Add($x) }
     if ($un -and $v.Status -eq 'SUCCESS') { & $add (New-CheckItem 'Last test' 'Passed' -Text 'The last uninstall on this device worked.' -Evidence $v.Headline) }
     elseif ($un -and $v.Status -eq 'FAILED') { & $add (New-CheckItem 'Last test' 'Finding' 'High' "The last uninstall failed: $($v.Headline)" -Evidence $(if ($v.Code) { "Code $($v.Code.Display)" }) -Fix 'Fix the uninstall command first. The tab Logs & solution shows the steps.') }
     elseif ($v.Status -eq 'SUCCESS' -and $v.Tested) { & $add (New-CheckItem 'Last test' 'Passed' -Text 'The last installation on this device worked.' -Evidence $v.Headline) }
     elseif ($v.Status -eq 'FAILED') { & $add (New-CheckItem 'Last test' 'Finding' 'High' "The last installation failed: $($v.Headline)" -Evidence $(if ($v.Code) { "Code $($v.Code.Display)" }) -Fix 'Fix the error first. The tab Logs & solution shows the steps.') }
     else { & $add (New-CheckItem 'Last test' 'Not checked' -Text "No final result of a test installation on this device yet ($($v.Status.ToLowerInvariant()))." -Fix 'Install the app once on a test device while the tool runs.') }
 
-    $lastA = if ($an.State.Attempts.Count) { $an.State.Attempts[$an.State.Attempts.Count - 1] } else { $null }
     if ($lastA -and $lastA.PSObject.Properties['Revision'] -and $null -ne $lastA.Revision -and "$($lastA.Revision)" -ne "$($p.Version)") { & $add (New-CheckItem 'Last test' 'Finding' 'Medium' "The last test used revision $($lastA.Revision) of the app, but Intune now has revision $($p.Version). The result does not prove the current package." -Evidence 'Policy revisions in the Intune log' -Fix 'Test the current revision once more.') }
 
     # A Store app has no detection rule, no commands and no return codes in the package: WinGet and the Store handle them.
@@ -232,8 +262,12 @@ function Get-PackageCheck {
         foreach ($x in @(Get-CommandPitfall $unCmd 'uninstall')) { & $add $x }
     }
     $rep = "$($p.RepairCommandLine)"; if ($rep.Trim() -and (Hide-Secret $rep) -ne $rep) { & $add (New-CheckItem 'Repair command' 'Finding' 'High' 'The repair command contains a password or key in readable form. It is masked here.' -Evidence (Hide-Secret $rep) -Fix 'Move the secret into the package.') }
-    $left = if ($rec -and $rec.Action -eq 'Uninstall' -and $adv) { @($adv.Checks | Where-Object { $_.Text -match '^Left behind|Still active' }) } else { $null }
-    if ($null -eq $left) { & $add (New-CheckItem 'Left behind after uninstall' 'Not checked' -Text 'No recorded uninstallation. Uninstall the app once while the tool runs.') }
+    $left = $null; $oldLeft = @($old | Where-Object { $_.Area -eq 'Left behind after uninstall' })
+    # "Not known" (the installation was never recorded) is not the same as "nothing left".
+    if ($rec -and $rec.Action -eq 'Uninstall' -and $adv -and -not @($adv.Checks | Where-Object { $_.Text -match '^What was left behind is not known' }).Count) { $left = @($adv.Checks | Where-Object { $_.Text -match '^Left behind|Still active' }) }
+    if ($null -eq $left -and -not $un -and $oldLeft.Count) { foreach ($x in $oldLeft) { & $carry $x } }
+    elseif ($null -eq $left -and $un -and $rec) { & $add (New-CheckItem 'Left behind after uninstall' 'Not checked' -Text 'Not known, because the tool has not recorded the installation before. Install the app once while the tool runs, then uninstall it again.') }
+    elseif ($null -eq $left) { & $add (New-CheckItem 'Left behind after uninstall' 'Not checked' -Text 'No recorded uninstallation. Uninstall the app once while the tool runs.') }
     elseif ($left.Count) { foreach ($x in $left) { & $add (New-CheckItem 'Left behind after uninstall' 'Finding' 'Medium' $x.Text -Evidence 'Recorded uninstallation') } }
     else { & $add (New-CheckItem 'Left behind after uninstall' 'Passed' -Text 'Nothing that the installation had brought was left.' -Evidence 'Recorded uninstallation') }
 
@@ -318,7 +352,9 @@ function Get-PackageCheck {
     if ($rec -and -not $un) { foreach ($x in @(Invoke-Source $an 'Rights of new services and tasks' { Get-EscalationRisk $rec } @())) { & $add $x } }
 
     # What the installation brought: signatures, runtimes, time
-    if ($un) { & $add (New-CheckItem 'Signatures and files' 'Not checked' -Text 'Not checked in an uninstall run. The install run checks the files and signatures.') }
+    $oldSign = @($old | Where-Object { $_.Area -in 'Signatures', 'Signatures and files' })
+    if ($un -and $oldSign.Count) { foreach ($x in $oldSign) { & $carry $x } }
+    elseif ($un) { & $add (New-CheckItem 'Signatures and files' 'Not checked' -Text 'Not checked in an uninstall run. The install run checks the files and signatures.') }
     elseif ($rec -and $an.Live -and ($sc = Invoke-Source $an 'Signatures' { Get-SignatureCheck $rec })) {
         if ($sc.Invalid.Count) { & $add (New-CheckItem 'Signatures' 'Finding' 'High' "$(Format-Count $sc.Invalid.Count 'file') with a broken or untrusted signature." -Evidence (($sc.Invalid | Select-Object -First 3) -join '; ') -Fix 'Get a correctly signed build from the vendor. A changed signed file can mean tampering.') }
         if ($sc.Unsigned.Count) { & $add (New-CheckItem 'Signatures' 'Finding' 'Low' "$(Format-Count $sc.Unsigned.Count 'program or DLL') without a signature." -Evidence (($sc.Unsigned | Select-Object -First 3) -join '; ') -Fix 'Ask the security team if App Control or AppLocker allows these files.') }
@@ -340,14 +376,15 @@ function Get-PackageCheck {
         else { & $add (New-CheckItem 'Install time' 'Passed' -Text "The installation took $(if ($min -lt 1) { 'less than a minute' } else { (Format-Count ([int][math]::Round($min)) 'minute') }) of $limit allowed." ) }
     }
 
-    # Lifecycle: one install is not enough. A package is ready only when install and uninstall were both tested.
+    # The other findings of the saved run. Without them an uninstall run would hide a finding of the installation, and the other way round.
+    $mine = @($list | ForEach-Object { Protect-Text "$($_.Text)" $script:DbWords -KeepId }); $only = if ($un) { 'App starts', 'Privilege escalation', 'Scheduled task', 'Installation', 'Runtimes', 'Upgrade', 'Install time', 'Standard user' } else { @() }
+    foreach ($x in @($old | Where-Object { $_.Area -notin 'Last test', 'Lifecycle', 'Requirements', 'Left behind after uninstall', 'Signatures', 'Signatures and files' -and $mine -notcontains $_.Text })) { if ($x.Status -eq 'Finding' -or $x.Area -in $only) { & $carry $x } }
+
+    # Lifecycle: one install is not enough. A package is ready only when install, uninstall and reinstall of this revision were tested.
     if (-not $store) {
-        $runs = @(try { Get-TestRecord -App $an.State.Name } catch { @() })
-        $okIn = @($runs | Where-Object { $_.Result -eq 'SUCCESS' -and "$($_.Headline)" -notmatch '(?i)removed|uninstall' }).Count -or ($v.Status -eq 'SUCCESS' -and $v.Tested -and -not $un)
-        $okUn = @($runs | Where-Object { $_.Result -eq 'SUCCESS' -and "$($_.Headline)" -match '(?i)removed|uninstall' }).Count -or ($un -and $v.Status -eq 'SUCCESS')
-        $miss = @($(if (-not $okIn) { 'a successful install' } else { '' }), $(if (-not $okUn) { 'a successful uninstall' } else { '' }), $(if (-not $rec) { 'a recorded installation' } else { '' }) | Where-Object { $_ })
-        if ($miss.Count) { & $add (New-CheckItem 'Lifecycle' 'Not checked' -Text "Still missing: $($miss -join ', '). Test install, uninstall and reinstall while the tool runs.") }
-        else { & $add (New-CheckItem 'Lifecycle' 'Passed' -Text 'Install and uninstall were both tested successfully.' -Evidence 'Saved test runs') }
+        $miss = @(Get-LifeGap $life.Runs) + @(if (-not $rec -and -not $un) { 'a recorded installation' })
+        if ($miss.Count) { & $add (New-CheckItem 'Lifecycle' 'Not checked' -Text "Still missing: $($miss -join ', '). Test install, uninstall and reinstall while the tool runs.$(if ($life.Other) { " Not counted: $(Format-Count $life.Other 'saved run') of another revision or app ID." })") }
+        else { & $add (New-CheckItem 'Lifecycle' 'Passed' -Text 'Install, uninstall and reinstall of this revision were tested successfully.' -Evidence 'Saved test runs') }
     }
 
     $items = @($list | Sort-Object @{ e = { if ($_.Status -eq 'Finding') { 0 } elseif ($_.Status -eq 'Not checked') { 1 } else { 2 } } }, @{ e = { $script:CheckRank[$_.Severity] } })
@@ -424,7 +461,7 @@ function Get-DeviceOverview {
 function Get-OverviewBlock {
     param($Overview)
     $o = $Overview; $c = [Globalization.CultureInfo]::InvariantCulture
-    New-Block 'This device' @(New-Line ((@($o.Counts.Keys | ForEach-Object { "$($o.Counts[$_]) $($_.ToLowerInvariant())" })) -join ', ') -Sub "$(Format-Count $o.Total 'app') in the live list, $($o.When)")
+    New-Block $(if ($script:SourceInfo) { "Device $(Get-DeviceLabel $false), copied logs" } else { 'This device' }) @(New-Line ((@($o.Counts.Keys | ForEach-Object { "$($o.Counts[$_]) $($_.ToLowerInvariant())" })) -join ', ') -Sub "$(Format-Count $o.Total 'app') in the live list, $($o.When)")
     New-Block 'Look at these first' @(foreach ($x in $o.First) { New-Line $x.Name -Tone $(if ($x.Bucket -eq 'Failed') { 'Bad' } else { 'Warn' }) -Sub "$($x.Bucket)$(if ($x.Old) { ', for more than an hour' }): $($x.Reason)" -Mark $(if ($x.Time) { $x.Time.ToString('d MMM HH:mm', $c) } else { '' }) })
     New-Block 'By reason' @(foreach ($g in $o.Groups) { New-Line "$($g.Bucket): $($g.Reason)" -Mark "$($g.Count)" -Tone $(switch ($g.Bucket) { 'Failed' { 'Bad' } 'Works' { 'Good' } 'Waiting' { '' } default { 'Dim' } }) -Sub ((@($g.Apps | Select-Object -First 5) -join ', ') + $(if ($g.Apps.Count -gt 5) { " and $($g.Apps.Count - 5) more" })) })
 }
@@ -437,7 +474,7 @@ function Export-DeviceOverview {
     $o.Items | Sort-Object @{ e = { [array]::IndexOf(@('Failed', 'Waiting', 'Unclear', 'Works', 'Not for this device'), $_.Bucket) } }, Name | Select-Object Name, Kind, Bucket, Status, Reason, @{ n = 'Time'; e = { if ($_.Time) { $_.Time.ToString('yyyy-MM-dd HH:mm:ss') } } } | Export-Csv -LiteralPath "$base.csv" -NoTypeInformation -Encoding UTF8
     $h = New-Object System.Text.StringBuilder; $e = { param($x) Protect-Html "$x" }
     [void]$h.AppendLine((Get-ReportHead 'Device overview'))
-    [void]$h.AppendLine("<h1>Device overview</h1><p class=`"dim`">$(& $e $o.When). $(Format-Count $o.Total 'app').</p><section><h2>Counts</h2><table><tr>$(($o.Counts.Keys | ForEach-Object { "<th>$(& $e $_)</th>" }) -join '')</tr><tr>$(($o.Counts.Keys | ForEach-Object { '<td class="n">' + $o.Counts[$_] + '</td>' }) -join '')</tr></table></section>")
+    [void]$h.AppendLine("<h1>Device overview</h1><p class=`"dim`">$(if ($script:SourceInfo) { 'Copied logs of ' })$(& $e (Get-DeviceLabel)). $(& $e $o.When). $(Format-Count $o.Total 'app').</p><section><h2>Counts</h2><table><tr>$(($o.Counts.Keys | ForEach-Object { "<th>$(& $e $_)</th>" }) -join '')</tr><tr>$(($o.Counts.Keys | ForEach-Object { '<td class="n">' + $o.Counts[$_] + '</td>' }) -join '')</tr></table></section>")
     [void]$h.AppendLine('<section><h2>Look at these first</h2><ul>'); foreach ($x in $o.First) { [void]$h.AppendLine("<li><b>$(& $e $x.Name)</b>: $(& $e $x.Bucket), $(& $e $x.Reason)</li>") }; [void]$h.AppendLine('</ul></section>')
     [void]$h.AppendLine('<section><h2>By reason</h2><div class="scroll"><table><tr><th>Group</th><th>Reason</th><th>Apps</th></tr>')
     foreach ($g in $o.Groups) { [void]$h.AppendLine("<tr><td>$(& $e $g.Bucket)</td><td>$(& $e $g.Reason)</td><td>$(& $e ($g.Apps -join ', '))</td></tr>") }
@@ -460,8 +497,8 @@ function Get-TestFact {
     $os = try { Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -ErrorAction Stop } catch { $null }
     $ua = try { Test-UserAdmin } catch { $null }
     $arch = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
-    $table = if ($Analysis.PSObject.Properties['Check'] -and $Analysis.Check) { ConvertTo-Json -Compress -InputObject @($Analysis.Check.Items | ForEach-Object { [ordered]@{ Area = $_.Area; Status = $_.Status; Severity = $_.Severity; Text = (Protect-Text "$($_.Text)" $script:DbWords -KeepId) } }) } else { '' }
-    if ($table.Length -gt 8000) { $table = '' }
+    $table = if ($Analysis.PSObject.Properties['Check'] -and $Analysis.Check) { ConvertTo-Json -Compress -InputObject @($Analysis.Check.Items | ForEach-Object { $o = [ordered]@{ Area = $_.Area; Status = $_.Status; Severity = $_.Severity; Text = (Protect-Text "$($_.Text)" $script:DbWords -KeepId) }; if ($_.PSObject.Properties['Saved']) { $o.Saved = 1 }; $o }) } else { '' }
+    if ($table.Length -gt 30000) { $table = '' }
     $intent = if ($null -ne $p.Intent -and $script:IntentNames.ContainsKey([int]$p.Intent)) { $script:IntentNames[[int]$p.Intent] } elseif ($null -ne $p.Intent) { "$($p.Intent)" } else { '' }
     [ordered]@{
         Action = $(if ($st.Intent -eq 4 -or ($a -and $a.Action -eq 'Uninstall')) { 'Uninstall' } else { 'Install' }); Intent = $intent
@@ -573,7 +610,7 @@ function Export-TestRecord {
     $flat = @($Rows | ForEach-Object { $r = $_; $o = [ordered]@{}; foreach ($c in $cols) { $o[$c] = $(if ($r.PSObject.Properties[$c]) { "$($r.$c)" } else { '' }) }; [pscustomobject]$o })
     $csv = [IO.Path]::ChangeExtension($file, 'csv'); $json = [IO.Path]::ChangeExtension($file, 'json')
     if ($flat.Count) { $flat | Export-Csv -LiteralPath $csv -NoTypeInformation -Encoding UTF8 } else { [IO.File]::WriteAllText($csv, (($cols | ForEach-Object { "`"$_`"" }) -join ',')) }
-    $doc = [ordered]@{ Tool = "Intune App Watch $script:ToolVersion by $script:Author"; Created = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss'); App = $App; HtmlFile = (Split-Path $file -Leaf); HtmlSha256 = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash; Runs = $flat }
+    $doc = [ordered]@{ Tool = "$script:ToolName $script:ToolVersion"; Created = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss'); App = $App; HtmlFile = (Split-Path $file -Leaf); HtmlSha256 = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash; Runs = $flat }
     [IO.File]::WriteAllText($json, (ConvertTo-Json -InputObject $doc -Depth 4), (New-Object Text.UTF8Encoding $false))
     return $file
 }
@@ -647,7 +684,7 @@ function Get-PsadtLogText {
     $pl = @($Analysis.PackageLogs | Where-Object { $_ -and $_.Kind -eq 'PSADT log' -and $_.File } | Select-Object -First 1)
     if (-not $pl.Count -or -not (Test-Path -LiteralPath $pl[0].File)) { return $null }
     $a = $Analysis.State.Attempts; $from = if ($a.Count) { $a[$a.Count - 1].Start } else { $null }
-    $txt = Read-SharedText $pl[0].File 8MB; $sel = Select-InstallerSession $txt $from $null
+    $txt = Read-InstallerLog $pl[0].File; $sel = Select-InstallerSession $txt $from $null
     [pscustomobject]@{ Name = $pl[0].Name; Text = $sel.Text; Note = $sel.Note }
 }
 
@@ -685,8 +722,9 @@ function Save-PackageScript {
 function Get-PackageScriptCopy {
     # The newest kept copy of the package scripts of an app (highest revision).
     param([string]$AppId)
-    $root = Get-PackageScriptFolder; if (-not $AppId -or -not (Test-Path -LiteralPath $root)) { return }
-    Get-ChildItem -LiteralPath $root -Directory | Where-Object { $_.Name -like "$AppId`_*" } | Sort-Object { [int]($_.Name -replace '^.*_', '') } -Descending | Select-Object -First 1
+    if (-not $AppId) { return }
+    $roots = @((Get-PackageScriptFolder), $(if ($script:SharedChangePath) { Join-Path $script:SharedChangePath 'Package scripts' }) | Where-Object { $_ -and (Test-Path -LiteralPath $_) }); if (-not $roots.Count) { return }
+    Get-ChildItem -LiteralPath $roots -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -like "$AppId`_*" } | Sort-Object { [int]($_.Name -replace '^.*_', '') } -Descending | Select-Object -First 1
 }
 
 function ConvertTo-BlockText {
@@ -710,7 +748,7 @@ function Save-CommandFolder {
     $dir = New-LogFolder $an.State.Name $Base 'commands'; $utf = New-Object Text.UTF8Encoding $true
     $have = [System.Collections.Generic.List[string]]::new(); $miss = [System.Collections.Generic.List[string]]::new()
     $put = { param($name, $text) [IO.File]::WriteAllText((Join-Path $dir $name), "$text", $utf); $have.Add($name) }
-    & $put 'Commands.txt' ("Intune App Watch by $script:Author. $($an.State.Name). Passwords and keys are masked.`r`n`r`n" + (ConvertTo-BlockText @(Get-CommandBlock $an $AiResult)))
+    & $put 'Commands.txt' ("$script:ToolName. $($an.State.Name). Passwords and keys are masked.`r`n`r`n" + (ConvertTo-BlockText @(Get-CommandBlock $an $AiResult)))
     if ($p) {
         $set = [ordered]@{}; foreach ($n in 'Id', 'Name', 'InstallCommandLine', 'UninstallCommandLine', 'SetUpFilePath', 'InstallEx', 'ReturnCodes', 'RequirementRules', 'ExtendedRequirementRules', 'DetectionRule', 'Intent') { if ($p.PSObject.Properties[$n]) { $set[$n] = $p.$n } }
         & $put 'Intune settings.json' (Hide-Secret (ConvertTo-Json -InputObject ([pscustomobject]$set) -Depth 6))
@@ -725,11 +763,11 @@ function Save-CommandFolder {
     if ($Live -and $id) { try { [void](Save-PackageScript -AppId $id) } catch { Write-ToolError 'Package scripts' $_ } }
     $copy = Get-PackageScriptCopy $id
     if ($copy) { Copy-Item -LiteralPath $copy.FullName -Destination (Join-Path $dir 'Package scripts') -Recurse; $have.Add("Package scripts (revision $($copy.Name -replace '^.*_', ''), copied while Intune installed it)") }
-    else { $miss.Add('Package scripts (for example Invoke-AppDeployToolkit.ps1): not kept. Intune deletes C:\Windows\IMECache\<app id> after the installation. Keep the tool open as administrator during the next installation, then download again.') }
+    else { $miss.Add('Package scripts (for example Invoke-AppDeployToolkit.ps1): not kept. Intune deletes C:\Windows\IMECache\<app id> after the installation. Install the background recorder, or keep the tool open as administrator during the next installation, then download again.') }
     $log = try { Get-PsadtLogText $an } catch { $null }
     if ($log -and $log.Text) { & $put "PSADT log of this run - $(Get-SafeName $log.Name)$(if ($log.Name -notmatch '\.log$') { '.log' })" (Hide-Secret $log.Text) }
     elseif ("$($p.InstallCommandLine)" -match '(?i)deploy-application|invoke-appdeploytoolkit') { $miss.Add('PSADT log of this run: not found on this device.') }
-    $read = @("Intune App Watch by $script:Author", "App: $($an.State.Name)", "Saved: $((Get-Date).ToString('yyyy-MM-dd HH:mm'))", '', 'In this folder:') + @($have | ForEach-Object { "- $_" }) + @(if ($miss.Count) { ''; 'Not in this folder:'; $miss | ForEach-Object { "- $_" } }) + @('', 'Passwords and keys are masked. Read the files before you give them to others: they can contain names of computers, users and paths.')
+    $read = @("$script:ToolName", "App: $($an.State.Name)", "Saved: $((Get-Date).ToString('yyyy-MM-dd HH:mm'))", '', 'In this folder:') + @($have | ForEach-Object { "- $_" }) + @(if ($miss.Count) { ''; 'Not in this folder:'; $miss | ForEach-Object { "- $_" } }) + @('', 'Passwords and keys are masked. Read the files before you give them to others: they can contain names of computers, users and paths.')
     [IO.File]::WriteAllText((Join-Path $dir 'Read me.txt'), ($read -join "`r`n") + "`r`n", $utf)
     [pscustomobject]@{ Path = $dir; Have = @($have); Missing = @($miss) }
 }
@@ -804,7 +842,7 @@ function Get-CommandBlock {
 function New-CommandAiPrompt {
     # The facts for the AI: commands, rules, PSADT hooks of the run, the error and article excerpts. Everything masked.
     param($Analysis, [object[]]$Words)
-    $an = $Analysis; $p = $an.State.Policy; $v = $an.Verdict; $f = [System.Collections.Generic.List[string]]::new(); $n = 0; $m = { param($t) Protect-Text "$t" $Words }
+    $an = $Analysis; $p = $an.State.Policy; $v = $an.Verdict; $f = [System.Collections.Generic.List[string]]::new(); $n = 0; $m = { param($t) Protect-Text ("$t" -replace '\s+', ' ').Trim() $Words }
     $add = { param($t) $script:cmdAiN++; $f.Add("[E$($script:cmdAiN)] $(& $m $t)") }; $script:cmdAiN = 0
     & $add "Install command: $($p.InstallCommandLine)"; & $add "Uninstall command: $($p.UninstallCommandLine)"
     if ($an.Installer) { & $add "Installer type: $($an.Installer.Name) ($($an.Installer.Evidence))" }
@@ -842,6 +880,8 @@ function Invoke-CommandAi {
     $words = Get-RedactionList $RedactWord $Analysis.State.Name; $prompt = New-CommandAiPrompt $Analysis $words
     $out = [pscustomobject]@{ Used = $false; Engine = ''; Model = ''; Problem = ''; Prompt = $prompt; Scores = [ordered]@{}; Suggestions = @(); Warnings = @() }
     $answer = ''
+    # -Ai Off: no AI at all, also not Copilot with a saved sign-in.
+    if ($Ai -eq 'Off') { $out.Problem = 'The AI is switched off (-Ai Off).'; return $out }
     if ($Ai -ne 'Local' -and (Get-CopilotSetting).On) {
         $c = Find-Copilot $CopilotPath
         if ($c.Path) { $x = Invoke-CopilotAsk $c.Path ("$script:AiRole Answer with text only and do not use tools.`n" + $prompt) (Get-CopilotSetting).GitHub; $answer = $x.Answer; $out.Engine = 'GitHub Copilot'; if (-not $answer) { $out.Problem = "$($x.Problem) " } }

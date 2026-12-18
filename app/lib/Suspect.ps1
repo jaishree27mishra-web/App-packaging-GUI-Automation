@@ -56,7 +56,7 @@ function Resolve-LoggedPath {
 function New-Suspect {
     param([string]$File, [string]$Kind, [string]$Certainty, [string]$Source, [string]$Quote, $Time, [string]$Program, [string]$ProgramPath, [string]$Detail, [string]$Code)
     $path = Resolve-LoggedPath $File; $quoteText = ($Quote -replace '\s+', ' ').Trim()
-    [pscustomobject]@{ Name = ($File -split '\\')[-1]; Path = "$path"; Kind = $Kind; Certainty = $Certainty; Source = $Source; Quote = $quoteText.Substring(0, [math]::Min(320, $quoteText.Length)); Time = $Time
+    [pscustomobject]@{ Name = ($File -split '\\')[-1]; Path = "$path"; Kind = $Kind; Certainty = $Certainty; Source = $Source; Quote = $(& { $q = Hide-Secret $quoteText; $q.Substring(0, [math]::Min(320, $q.Length)) }); Time = $Time
         Program = $Program; ProgramPath = "$(Resolve-LoggedPath $ProgramPath)"; Detail = $Detail; Code = $Code }
 }
 
@@ -387,7 +387,11 @@ function Get-SuspectPrompt {
     if ($s.Named) {
         $l.Add("Suspected file: $($s.Line) Certainty: $($s.Certainty). Named by: $($s.Source)"); $l.Add("Message: $($s.Quote)")
         foreach ($x in @($s.Checks) + @($s.Others)) { if ($x) { $l.Add("- $x") } }
-        $l.Add('Say if this file can be the reason for the failure, which product or runtime normally installs it, and how to add that to the package.')
+        $l.Add($(switch ($s.Kind) {
+                    'Locked' { 'Say if this locked file can be the reason for the failure, which program can hold it open, and how the package can close that program first.' }
+                    { $_ -in 'Blocked', 'Access' } { 'Say if this blocked file can be the reason for the failure, and which rule or right must be changed for it.' }
+                    default { 'Say if this file can be the reason for the failure, which product or runtime normally installs it, and how to add that to the package.' }
+                }))
     }
     else { $l.Add('Suspected file: none. No log, event or file list names a file. Do not name a file as the cause. Say what kind of problem is likely and what to look for with Process Monitor.') }
     foreach ($x in $s.Hints) { $l.Add("- $x") }
@@ -401,7 +405,7 @@ function Add-AiFileNote {
     $tools = '(?i)^(?:procmon(?:64a?)?|psexec(?:64)?|msiexec|regsvr32|sxstrace|dumpbin|depends|dependencies|dependenciesgui|cmd|powershell|pwsh|vc_?redist[\w.\-]*|eventvwr|taskmgr|sfc|dism|setup|install|intunewinapputil)\.exe$'
     $known = @(Get-NamedFile $Ai.Prompt | ForEach-Object { ($_ -split '\\')[-1].ToLowerInvariant() })
     $new = @(Get-NamedFile $Ai.Answer | ForEach-Object { ($_ -split '\\')[-1] } | Where-Object { $_ -notmatch $tools -and $known -notcontains $_.ToLowerInvariant() } | Sort-Object -Unique | Select-Object -First 6)
-    if ($new.Count) { $Ai.Answer += "`n`nNote from Intune App Watch: the answer names $($new -join ', '). No log of this installation contains $(if ($new.Count -gt 1) { 'these names' } else { 'this name' }), so it is only an idea of the AI." }
+    if ($new.Count) { $Ai.Answer += "`n`nNote from $script:ToolName`: the answer names $($new -join ', '). No log of this installation contains $(if ($new.Count -gt 1) { 'these names' } else { 'this name' }), so it is only an idea of the AI." }
     return $Ai
 }
 

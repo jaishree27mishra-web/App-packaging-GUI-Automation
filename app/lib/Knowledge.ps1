@@ -150,7 +150,7 @@ $script:MsiMessages = @{
     1308 = 'A source file is missing'; 1309 = 'A source file could not be opened'; 1310 = 'A target file could not be created'; 1311 = 'A CAB source file is missing'
     1316 = 'The MSI file could not be read'; 1321 = 'The installer has no permission to change a file'; 1327 = 'A drive in the path does not exist'
     1330 = 'A CAB file has an invalid signature'; 1335 = 'A CAB file is corrupt'; 1401 = 'A registry key could not be created'; 1402 = 'A registry key could not be opened'
-    1406 = 'A registry value could not be written'; 1500 = 'Another installation is in progress'; 1605 = 'Not enough disk space'; 1606 = 'A network or folder location could not be accessed'
+    1601 = 'Not enough disk space'; 1406 = 'A registry value could not be written'; 1500 = 'Another installation is in progress'; 1605 = 'Not enough disk space'; 1606 = 'A network or folder location could not be accessed'
     1609 = 'A user or group in the package does not exist'; 1704 = 'Another installation is suspended'; 1706 = 'The installation source of a product is missing'
     1714 = 'The older version could not be removed'; 1719 = 'The Windows Installer service could not be accessed'; 1720 = 'A script inside the MSI failed'
     1721 = 'A program needed by the MSI could not be started'; 1722 = 'A program started by the MSI failed'; 1723 = 'A DLL inside the MSI could not be run'

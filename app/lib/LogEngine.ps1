@@ -18,6 +18,8 @@ function ConvertTo-LooseDate {
     # GRS dates are written in the culture of the device. Try invariant first, then the local culture.
     param([string]$Text)
     $out = [datetime]::MinValue
+    # Day.month.year with dots is never the US order, so it is read as day first.
+    if ($Text -match '^\s*\d{1,2}\.\d{1,2}\.\d{4}' -and [datetime]::TryParse($Text, [Globalization.CultureInfo]::GetCultureInfo('de-DE'), 'AssumeUniversal, AdjustToUniversal', [ref]$out)) { return $out.ToLocalTime() }
     if ([datetime]::TryParse($Text, $script:Inv, 'AssumeUniversal, AdjustToUniversal', [ref]$out)) { return $out.ToLocalTime() }
     if ([datetime]::TryParse($Text, [Globalization.CultureInfo]::CurrentCulture, 'AssumeUniversal, AdjustToUniversal', [ref]$out)) { return $out.ToLocalTime() }
     return $null
@@ -47,6 +49,26 @@ function Read-SharedText {
         $sr = New-Object IO.StreamReader($fs, $enc, $true)
         return $sr.ReadToEnd()
     } catch { return '' } finally { if ($sr) { $sr.Dispose() } elseif ($fs) { $fs.Dispose() } }
+}
+
+function Read-InstallerLog {
+    # An installer log. Of a large one only the last part is read. A big MSI writes more than that after the error, while it takes everything back,
+    # so the place of the first "Return value 3" of the last run is read too.
+    param([string]$Path, [int64]$Max = 8MB)
+    # English and German MSI logs: "Verbose logging started" / "Ausfuehrliche Protokollierung gestartet", "Return value 3" / "Rueckgabewert 3".
+    $text = Read-SharedText $Path $Max; $startRx = [regex]'(?:Verbose logging|Protokollierung) gestartet|Verbose logging started'; $failRx = [regex]'(?:eturn value|ckgabewert) 3'; $hit = ''; $fs = $null; $sr = $null
+    try {
+        $len = (Get-Item -LiteralPath $Path -ErrorAction Stop).Length
+        if ($len -le $Max -or $startRx.IsMatch($text)) { return $text }
+        $fs = [IO.File]::Open($Path, 'Open', 'Read', 'ReadWrite, Delete'); $sr = New-Object IO.StreamReader($fs, [Text.Encoding]::UTF8, $true)
+        $buf = New-Object char[] 2097152; $carry = ''
+        while ($fs.Position -lt $len - $Max + 4MB -and ($n = $sr.ReadBlock($buf, 0, $buf.Length)) -gt 0) {
+            $part = $carry + (New-Object string $buf, 0, $n); $ms = $startRx.Matches($part); $from = if ($ms.Count) { $ms[$ms.Count - 1].Index } else { -1 }; if ($from -ge 0) { $hit = '' } else { $from = 0 }
+            if (-not $hit) { $fm = $failRx.Match($part, $from); $e = if ($fm.Success) { $fm.Index } else { -1 }; if ($e -ge 0) { $a = [math]::Max($from, $e - 200000); $hit = $part.Substring($a, [math]::Min($part.Length, $e + 40000) - $a) } }
+            $carry = $part.Substring([math]::Max(0, $part.Length - 200000))
+        }
+    } catch { Write-Verbose "Only the end of the log was read: $($_.Exception.Message)" } finally { if ($sr) { $sr.Dispose() } elseif ($fs) { $fs.Dispose() } }
+    if ($hit) { return "$hit`r`n$text" } else { return $text }
 }
 
 function New-LogReader {
@@ -505,6 +527,15 @@ function Set-ReportStory {
         if ($code) { $txt += " (code $((Get-ErrorInfo $code).Hex))" }
         Add-Story $State $Time 'Report' $txt $lvl
     }
+}
+
+function Get-SessionNow {
+    # The clock on a live device. For copied logs the last line of all logs, not the last line of this app: then a run that never ended is seen.
+    param($Session, $State)
+    if ($Session.Live) { return Get-Date }
+    if ($Session.LastTime) { return $Session.LastTime }
+    if ($State -and $State.LastEntry) { return $State.LastEntry }
+    return Get-Date
 }
 
 function Get-Verdict {

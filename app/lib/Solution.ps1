@@ -15,12 +15,13 @@ $script:DecisiveRx = New-Object Text.RegularExpressions.Regex ('lpExitCode|resul
 # Lines that only report a result. The real error comes before them.
 $script:ResultRx = New-Object Text.RegularExpressions.Regex ('Handler completed with action status|could not be installed after|lpExitCode|ReportingState|based on report|EnforcementState|Execution completed with action status|Exitcode is defined as|ended with exit code|MainEngineThread is returning|Execution (failed|completed) with exit code|Return value 3|Product: .* -- Installation (failed|operation failed)|Completed execution', 'IgnoreCase, Compiled')
 $script:BadWordRx = New-Object Text.RegularExpressions.Regex ('\b(error|failed|failure|fail|exception|denied|fatal|cannot|could not|not found|timed? ?out|NotComputed|Return value 3|blocked)\b', 'IgnoreCase, Compiled')
-$script:NoiseRx = New-Object Text.RegularExpressions.Regex ('process timeout milliseconds|GRS values|Reading GRS|error code: ,|error code: 0\b|without error|0 errors?\b|no errors?\b|errors?\s*[:=]\s*0\b', 'IgnoreCase, Compiled')
+$script:NoiseRx = New-Object Text.RegularExpressions.Regex ('process timeout milliseconds|GRS values|Reading GRS|error code: ,|error code: 0\b|without error|0 errors?\b|no errors?\b|errors?\s*[:=]\s*0\b|Failed to read the reporting cache', 'IgnoreCase, Compiled')
 $script:AiToolFiles = '(?i)^(?:procmon(?:64a?)?|psexec(?:64)?|msiexec|regsvr32|sxstrace|dumpbin|depends|dependencies|dependenciesgui|cmd|powershell|pwsh|vc_?redist[\w.\-]*|eventvwr|taskmgr|sfc|dism|setup|install|intunewinapputil|winget|appenforce\.log|appworkload\.log|agentexecutor\.log|intunemanagementextension\.log)(\.exe)?$'
 
 #region facts
 
-function Limit-Line { param([string]$Text, [int]$Max = 260) $t = ($Text -replace '\s+', ' ').Trim(); if ($t.Length -gt $Max) { $t.Substring(0, $Max - 3) + '...' } else { $t } }
+# Passwords are masked before a text is cut: half of a password would not be found any more.
+function Limit-Line { param([string]$Text, [int]$Max = 260) $t = ((Hide-Secret $Text) -replace '\s+', ' ').Trim(); if ($t.Length -gt $Max) { $t.Substring(0, $Max - 3) + '...' } else { $t } }
 
 function Get-LineIndex {
     # Line starts of a file, read once. Large files are read only at the end, so their line numbers are not known.
@@ -151,7 +152,7 @@ function Get-MissingLog {
     foreach ($x in @($an.EventsNotReadable)) { if ($x) { "Event Viewer, ${x}: not readable$(if (-not $an.IsAdmin) { '. Start the tool as administrator' })." } }
     if ($an.PSObject.Properties['EventsNotThere']) { foreach ($x in @($an.EventsNotThere)) { if ($x) { "Event Viewer, ${x}: this event log does not exist on this device." } } }
     if (-not $an.Live) { 'Event Viewer, registry and detection rules: not checked, because the logs come from another computer.' }
-    elseif ($who -eq 'Intune' -and -not $an.IsAdmin) { 'Intune status in the registry: not readable without administrator rights.' }
+    elseif ($who -eq 'Intune' -and -not $an.IsAdmin -and -not (Test-IntuneStatus)) { 'Intune status in the registry: not readable without administrator rights.' }
 }
 
 function Get-ArticleReview {
@@ -176,32 +177,50 @@ function New-AiFacts {
     # Every fact gets a number, so the answer can name its evidence.
     param($Analysis)
     $an = $Analysis; $v = $an.Verdict; $who = Get-AppSource $an.State.Policy; $e = New-Object System.Collections.Generic.List[string]; $a = New-Object System.Collections.Generic.List[string]
+    # A big app has long commands, many rules and many log files. The question still must stay short: a model on a processor needs minutes for a long one.
+    # Passwords are masked before a text is cut, because half of a password would not be found any more.
+    $cut = { param([string]$t, [int]$max) $t = ((Hide-Secret $t) -replace '\s+', ' ').Trim(); if ($t.Length -le $max) { $t } else { $k = [int]($max * 0.7); $t.Substring(0, $k) + ' ... ' + $t.Substring($t.Length - ($max - $k - 5)) } }
+    $more = { param([string]$t) $t = & $cut $t 500; if (($e -join '').Length + $t.Length -le 4500) { $e.Add($t) } }
+    # The verdict of the tool gets no number, so the AI cannot use it as its proof.
+    $own = New-Object System.Collections.Generic.List[string]
     $type = if ($an.PSObject.Properties['Installer'] -and $an.Installer) { $an.Installer.Name } else { '' }
-    $e.Add("Deployed with $(if ($who -eq 'Intune') { 'Microsoft Intune' } else { "Microsoft $who" })$(if ($type) { ", installer type $type" }). Result: $($v.Status) - $($v.Headline). Stage: $($v.Stage).")
+    $own.Add("Deployed with $(if ($who -eq 'Intune') { 'Microsoft Intune' } else { "Microsoft $who" })$(if ($type) { ", installer type $type$(if (-not $an.Installer.Sure) { ' (a guess)' })" }). Result: $($v.Status) - $(& $cut $v.Headline 300). Stage: $($v.Stage).")
     if ($v.Code) { $e.Add("Error code: $($v.Code.Display). Known meaning: $($v.Code.Title).") }
     $chain = Get-ResultChain $an; if ($chain) { $e.Add($chain) }
-    if ($an.State.Policy.InstallCommandLine) { $e.Add("Install command: $($an.State.Policy.InstallCommandLine)") }
+    # Why the tool came to this result, when it saw something on the device. The general text about the error code is no fact, and the exit code is already in the chain.
+    foreach ($x in @($v.Why | Where-Object { $_ -and $_ -ne "$(if ($v.Code) { $v.Code.Why })" -and $_ -notmatch '^(The installer returned|Exit code \S+ is not in the return code list|Copied logs of|MSI line-of-business)' } | Select-Object -First 2)) { & $more "Reason of the result: $x" }
+    $att = if (@($an.State.Attempts).Count) { $an.State.Attempts[$an.State.Attempts.Count - 1] } else { $null }
+    $un = $an.State.Intent -eq 4 -or ($att -and $att.Action -eq 'Uninstall'); $line = if ($un) { $an.State.Policy.UninstallCommandLine } else { $an.State.Policy.InstallCommandLine }
+    if ($un) { $e.Add('This was an uninstallation, not an installation.') }
+    if ($line) { $e.Add("$(if ($un) { 'Uninstall' } else { 'Install' }) command: $(& $cut $line 500)") }
     $ex = ConvertFrom-JsonList "$($an.State.Policy.InstallEx)" | Select-Object -First 1
     if ($ex) { $e.Add("Runs as: $(if ([int]$ex.RunAs -eq 0) { 'the signed-in user' } else { 'SYSTEM' }). Maximum run time: $($ex.MaxRunTimeInMinutes) minutes.") }
     $lines = @(Get-DecisiveLine $an 12); $first = $lines | Where-Object { $_.First } | Select-Object -First 1
     if ($first) {
         $i = [array]::IndexOf($lines, $first); $near = @($lines[[math]::Max(0, $i - 2)..[math]::Min($lines.Count - 1, $i + 2)])
-        $e.Add("Lines around the first error ($($first.File)): $(($near | ForEach-Object { Limit-Line $_.Text 220 }) -join ' | ')")
+        $e.Add("Lines around the first error ($($first.File)): $(($near | ForEach-Object { "$(if ($_.File -ne $first.File) { "($($_.File)) " })$(Limit-Line $_.Text 220)" }) -join ' | ')")
     }
-    foreach ($l in @($lines | Where-Object { $_.Error -and -not $_.First } | Select-Object -Last 2)) { $e.Add("Later error line ($($l.File)): $(Limit-Line $l.Text 220)") }
-    foreach ($r in @($an.Rules)) { $e.Add("Detection rule: $($r.Rule). On the device: $($r.Actual). Result: $($r.Result).") }
+    foreach ($l in @($lines | Where-Object { $_.Error -and -not $_.First } | Select-Object -Last 2)) { & $more "Later error line ($($l.File)): $(Limit-Line $l.Text 220)" }
+    # The rules that do not match first. A suite can have dozens of them.
+    $rules = @(@($an.Rules | Where-Object { $_ -and $_.Result -ne 'Match' }) + @($an.Rules | Where-Object { $_ -and $_.Result -eq 'Match' }))
+    foreach ($r in @($rules | Select-Object -First 4)) { $e.Add("Detection rule: $(& $cut $r.Rule 260). On the device: $(& $cut $r.Actual 160). Result: $($r.Result).$(if ($r.Result -ne 'Match' -and $r.Hint) { " $(& $cut $r.Hint 300)" })") }
+    if ($rules.Count -gt 4) { $e.Add("$($rules.Count - 4) more detection rules: $(@($rules | Select-Object -Skip 4 | Group-Object Result | ForEach-Object { "$($_.Count) $($_.Name)" }) -join ', ').") }
     if ($an.ScriptRun) { $e.Add("Detection script run logged by Intune: exit code $($an.ScriptRun.ExitCode), output '$(Limit-Line $an.ScriptRun.Output 120)'$(if ($an.ScriptRun.Error) { ", error '$(Limit-Line $an.ScriptRun.Error 160)'" }).") }
-    foreach ($p in @($an.PackageLogs | Where-Object { $_.PSObject.Properties['Detail'] -and $_.Detail } | Select-Object -First 2)) { $e.Add("$($p.Kind) $($p.Name): $(Limit-Line $p.Detail 300)") }
-    if ($an.Suspect) { foreach ($x in ((Get-SuspectPrompt $an.Suspect) -split "`n" | Where-Object { $_ -and $_ -notmatch '^(Say|Do not)' } | Select-Object -First 3)) { $e.Add($x.TrimStart('-', ' ')) } }
+    foreach ($p in @($an.PackageLogs | Where-Object { $_.PSObject.Properties['Detail'] -and $_.Detail } | Select-Object -First 2)) { & $more "$($p.Kind) $($p.Name): $(Limit-Line $p.Detail 300)" }
+    if ($an.Suspect) { foreach ($x in ((Get-SuspectPrompt $an.Suspect) -split "`n" | Where-Object { $_ -and $_ -notmatch '^(Say|Do not|Suspected file: none|- File tracking: (the list|there is no list))' } | Select-Object -First 5)) {
+            # The message is often the log line that is already above.
+            $q = ($x -replace '^Message: ', '' -replace '\s+', ' ').Trim(); if ($x -like 'Message: *' -and $q.Length -gt 30 -and ($e -join ' ').Contains($q.Substring(0, [math]::Min(80, $q.Length)))) { continue }
+            & $more $x.TrimStart('-', ' ')
+        } }
     foreach ($b in @($an.Events | Where-Object { $_.Block -and $_.Related } | Select-Object -Last 1)) { $e.Add("Event $($b.Log) $($b.Id): $(Limit-Line $b.Message 260)") }
     if ($v.Status -eq 'FAILED') {
         # What the tool already proved or ruled out, so the AI does not search there. Facts that are already above are skipped.
         $nt = Get-NextTest $an
-        foreach ($x in @($nt.Proven | Where-Object { $_ -notmatch '^(The installer ran|Detection rule)' } | Select-Object -First 3)) { $e.Add("Proven by the tool: $x") }
-        foreach ($x in @($nt.Excluded | Select-Object -First 3)) { $e.Add("Ruled out by the tool: $x") }
+        foreach ($x in @($nt.Proven | Where-Object { $_ -notmatch '^(The installer ran|Detection rule)' } | Select-Object -First 3)) { & $more "Proven by the tool: $x" }
+        foreach ($x in @($nt.Excluded | Select-Object -First 3)) { & $more "Ruled out by the tool: $x" }
     }
     foreach ($r in @(Get-AiArticle $an)) { $a.Add("$($r.Tier) article '$(Limit-Line $r.Title 90)': $(Limit-Line $r.Excerpt 260)$(if ($r.Advice) { " Recommends: $(Limit-Line $r.Advice 200)" })") }
-    [pscustomobject]@{ Evidence = $e.ToArray(); Articles = $a.ToArray() }
+    [pscustomobject]@{ Evidence = $e.ToArray(); Articles = $a.ToArray(); Tool = $own.ToArray() }
 }
 
 function Get-ResultChain {
@@ -281,7 +300,7 @@ function ConvertFrom-AiAnswer {
         elseif ($rest -match '^<(.+)>$') { $rest = $Matches[1].Trim() }
         return [pscustomobject]@{ Refs = $refs.ToArray(); Text = $rest }
     }
-    $unsafe = '(?i)\b(disable|turn off|switch off|stop|uninstall|remove|bypass)\b.{0,40}\b(antivirus|defender|firewall|uac|user account control|applocker|app control|wdac|smartscreen|tamper protection|security software)\b|set-executionpolicy\s+(unrestricted|bypass)|\b(delete|clear)\b.{0,20}\b(event )?logs?\b'
+    $unsafe = '(?i)\b(disable|turn off|switch off|stop|uninstall|remove|bypass)\b.{0,40}\b(antivirus|defender|firewall|uac|user account control|applocker|app control|wdac|smartscreen|tamper protection|security software)\b|set-executionpolicy\s+(unrestricted|bypass)|\b(delete|clear)\b.{0,20}\b(event )?logs?\b|-e(nc(odedcommand)?)?\s+[A-Za-z0-9+/=]{16,}|\binvoke-expression\b|\biex\b|downloadstring|\b(iwr|irm|invoke-webrequest|invoke-restmethod)\b.{0,80}\|\s*(iex|invoke-expression)|remove-item\b.{0,80}-recurse|\bstop-process\b|\bset-mppreference\b|add-mppreference\b.{0,40}exclusion|\breg(\.exe)?\s+delete\b|\bbcdedit\b|\bformat(\.com)?\s+[a-z]:|\bcipher\s+/w|\bvssadmin\b.{0,20}delete|\bwevtutil\s+cl\b'
     # Advice that fits every failure. It counts only when a fact of this device asks for it.
     $generic = '(?i)^(?:try to |please )?(?:(?:restart|reboot)(?: the)? (?:device|computer|pc|machine|system)|re-?install(?:ing)? the app|(?:re-?deploy|redeploy|deploy) (?:the app )?again|(?:install|run) (?:all )?windows updates?|update windows|check (?:the )?(?:logs?|event viewer|event logs?)|contact (?:the )?(?:vendor|software vendor|support|microsoft)|sync (?:the device )?again|clear (?:the )?(?:cache|temp(?:orary)? files)|run sfc|run dism|make sure (?:the )?(?:device|computer) (?:meets|is up to date))\b'
     $text = (Format-AiText $Answer) -replace '(?s)<think>.*?</think>', ''
@@ -330,9 +349,11 @@ function ConvertFrom-AiAnswer {
         if ($r.Cause -match '(?i)\bnot (proven|known|clear|shown|certain)\b|\bunknown\b|\bcannot be (determined|found|said)\b|\bnot enough (facts|information|evidence)\b|\bno fact (shows|names)\b') { $r.CauseOpen = $true }
         elseif ($failed -and (Test-AiSymptom $r.Cause @($r.Failure, $Verdict.Headline, $(if ($Verdict.Code) { "$($Verdict.Code.Title) $($Verdict.Code.Display)" })))) { $r.CauseIsSymptom = $true; $r.Warnings.Add('The cause of the AI only repeats the failure. The real cause is still open.') }
     }
-    $causeE = @($r.CauseRefs | Where-Object { $_ -like 'E*' }).Count -gt 0
-    $stepE = @($r.Steps | Where-Object { @($_.Refs | Where-Object { $_ -like 'E*' }).Count }).Count -gt 0
-    if ($failed -and $r.Cause -and -not $r.CauseOpen -and -not $causeE -and @($r.CauseRefs).Count) { $r.Warnings.Add('The AI takes its cause only from an article. An article is context, not proof for this device.') }
+    # What the tool proved or ruled out helps the AI to say what is not the cause. It is no proof for a cause.
+    $toolIds = @([regex]::Matches($Prompt, '(?m)^(E\d+): (?:Proven|Ruled out) by the tool:') | ForEach-Object { $_.Groups[1].Value })
+    $causeE = @($r.CauseRefs | Where-Object { $_ -like 'E*' -and $toolIds -notcontains $_ }).Count -gt 0; $causeTool = -not $causeE -and @($r.CauseRefs | Where-Object { $toolIds -contains $_ }).Count -gt 0
+    $stepE = @($r.Steps | Where-Object { @($_.Refs | Where-Object { $_ -like 'E*' -and $toolIds -notcontains $_ }).Count }).Count -gt 0
+    if ($failed -and $r.Cause -and -not $r.CauseOpen -and -not $causeE -and @($r.CauseRefs).Count) { $r.Warnings.Add($(if ($causeTool) { 'The AI takes its cause only from a conclusion of the tool. That is no proof.' } else { 'The AI takes its cause only from an article. An article is context, not proof for this device.' })) }
     if ($failed -and $r.Failure -and -not @($r.FailureRefs | Where-Object { $_ -like 'E*' }).Count) { $r.Warnings.Add('The AI names no log line of this device for the failure.') }
     # A cause can name E facts and still take its explanation from an article: then most of its new words are only in the A facts.
     if ($failed -and $r.Cause -and -not $r.CauseOpen -and -not $r.CauseIsSymptom -and $causeE -and @($r.CauseRefs | Where-Object { $_ -like 'A*' }).Count) {
@@ -363,7 +384,7 @@ function ConvertFrom-AiAnswer {
     elseif ($failed -and $r.CauseOpen) { $max = 'low'; $why = 'it says itself that the facts do not prove the cause' }
     elseif ($failed -and $r.CauseIsSymptom) { $max = 'low'; $why = 'its cause only repeats the failure' }
     elseif ($failed -and $r.Cause -and -not $causeE) {
-        if (@($r.CauseRefs).Count) { $max = 'low'; $why = 'its cause rests only on articles' }
+        if (@($r.CauseRefs).Count) { $max = 'low'; $why = if ($causeTool) { 'its cause rests only on a conclusion of the tool' } else { 'its cause rests only on articles' } }
         elseif ($stepE) { $max = 'medium'; $why = 'its cause names no fact, only its steps do' }
         else { $max = 'low'; $why = 'it names no fact of this device' }
     }

@@ -81,7 +81,7 @@ param(
 
 # The scripts are in the folder app. Database, Reports, Changes and Logs stay in the tool folder above it.
 $script:ToolRoot = Split-Path $PSScriptRoot -Parent
-foreach ($part in 'Knowledge', 'LogEngine', 'ConfigMgr', 'Device', 'ToolLog', 'Installer', 'Web', 'Ai', 'LocalAi', 'Copilot', 'Database', 'Report', 'Files', 'Changes', 'Package', 'Checked', 'Suspect', 'Live', 'Windows', 'Notice', 'Feedback', 'Bundle', 'Solution', 'Audit', 'Window') { . (Join-Path $PSScriptRoot "lib\$part.ps1") }
+foreach ($part in 'Knowledge', 'LogEngine', 'ConfigMgr', 'Device', 'ToolLog', 'Installer', 'Web', 'Ai', 'LocalAi', 'Copilot', 'Database', 'Report', 'Files', 'Changes', 'Background', 'Package', 'Checked', 'Suspect', 'Live', 'Windows', 'Notice', 'Feedback', 'Bundle', 'Solution', 'Audit', 'Window') { . (Join-Path $PSScriptRoot "lib\$part.ps1") }
 
 $script:DefaultLogPath = Join-Path $env:ProgramData 'Microsoft\IntuneManagementExtension\Logs'
 if ($EvidencePath) { $script:EvidencePath = $EvidencePath }
@@ -100,7 +100,8 @@ function New-Session {
     foreach ($h in $history) { [void](Import-PolicyText $h.Text $s.Policies $s.PolicyHistory) }
     foreach ($h in $history) { Split-LogEntry $h.Text $h.Reader $s $s.Entries }
     Open-CmLog $s $Days
-    if ($s.Live) { $script:BootTime = Get-BootTime } else { $s | Add-Member -NotePropertyName Source -NotePropertyValue (Get-SourceInfo $Path) }
+    $script:SourceInfo = $null
+    if ($s.Live) { $script:BootTime = Get-BootTime } else { $script:SourceInfo = Get-SourceInfo $Path; $s | Add-Member -NotePropertyName Source -NotePropertyValue $script:SourceInfo }
     return $s
 }
 
@@ -171,6 +172,7 @@ function Get-AiAnswer {
     # Copilot first if the user signed in, then a model on this device.
     param($Analysis, [switch]$NoBrowser)
     $words = Get-RedactionList $RedactWord $Analysis.State.Name; $before = ''
+    if ($Ai -eq 'Off') { return [pscustomobject]@{ Used = $false; Cloud = $false; Engine = ''; Model = ''; Answer = ''; Problem = 'The AI is switched off (-Ai Off).'; Prompt = '' } }
     if ($Ai -ne 'Local' -and (Get-CopilotSetting).On) {
         Write-Host '  Asking Copilot...' -ForegroundColor DarkGray
         $r = Invoke-CopilotAnswer $Analysis $words $CopilotPath
@@ -190,6 +192,7 @@ function Get-AiAnswer {
 function Invoke-AiKey {
     # Key C in the in-depth analysis: asks an AI about this error and adds the answer to the report.
     param($Analysis, [string]$ReportFile)
+    if ($Ai -eq 'Off') { Write-Host '  The AI is switched off (-Ai Off).' -ForegroundColor Yellow; return }
     $words = Get-RedactionList $RedactWord $Analysis.State.Name; $local = $false
     if ($Ai -eq 'Local' -or -not (Get-CopilotSetting).On) {
         $s = if ($AiEndpoint) { [pscustomobject]@{ Ready = $true; Text = 'set up' } } else { Get-LocalAiState }
@@ -256,7 +259,7 @@ function Invoke-Analysis {
     }
     # A failing dependency: show the child with its own code and time, not an old attempt or a general text of the parent.
     foreach ($r in @($an.Related | Where-Object { $_.Kind -eq 'Depends on' -and $_.Name -ne 'Unknown app' })) {
-        $cs = Get-AppState $Session $r.Id; $cv = Get-Verdict $cs $(if ($Session.Live) { Get-Date } elseif ($cs.LastEntry) { $cs.LastEntry } else { Get-Date })
+        $cs = Get-AppState $Session $r.Id; $cv = Get-Verdict $cs (Get-SessionNow $Session $cs)
         $r | Add-Member -NotePropertyName Status -NotePropertyValue $cv.Status -Force; $r | Add-Member -NotePropertyName Headline -NotePropertyValue $cv.Headline -Force
         if ($cv.Status -ne 'FAILED') { continue }
         $newer = -not $v.From -or ($cv.From -and $cv.From -gt $v.From); $blocked = $State.BlockedBy -and "$($State.BlockedBy)" -ieq "$($r.Id)"
@@ -288,8 +291,11 @@ function Invoke-Analysis {
         $an.Installed = @(Invoke-Source $an 'Installed programs of the collected package' { Get-PackageProgram $State.Name $root } @())
     }
     if ($Session.Live -and $attempt -and $script:ChangePath) { $an.Changes = Invoke-Source $an 'List of changes' { Find-ChangeRecord $script:ChangePath $State.Id $attempt.Start } }
+    # A blocked file that this attempt wrote belongs to the app, also outside its package folder.
+    $wrote = @(if ($an.Changes) { $an.Changes.Items | Where-Object { $_.Group -eq 'File' -and $_.Path -match '(?i)\.(exe|dll|msi|sys|ocx|ps1|cmd|bat|vbs|js|tmp)$' } | ForEach-Object { $_.Path } })
+    if ($wrote.Count) { foreach ($e in @($an.Events | Where-Object { ($_.Block -or $_.Audit) -and -not $_.Related })) { $e.Related = Test-OwnBlock $e.Message $State $wrote } }
     if ($Session.Live -and $v.Status -eq 'RESTART PENDING') { $p = @(Get-PendingRestart); $v.Why.Add($(if ($p.Count) { "Windows says a restart is pending: $($p -join ', ')." } else { 'Windows shows no pending restart marker. If the device was restarted already, sync and analyse again.' })) }
-    if (-not $Session.Live -and $Session.PSObject.Properties['Source']) { $v.Why.Add($(if ($Session.Source.TimeZone) { "Copied logs: all times are in the time zone of the source device ($($Session.Source.TimeZone)$(if ($Session.Source.Computer) { ", $($Session.Source.Computer)" }))." } else { 'Copied logs: the time zone of the source device is not known. Times are shown as written in the logs, and "now" is the last line of the logs.' })) }
+    if (-not $Session.Live -and $Session.PSObject.Properties['Source']) { $v.Why.Add($(if ($Session.Source.TimeZone) { "Copied logs: all times are in the time zone of the source device ($($Session.Source.TimeZone)$(if ($Session.Source.Computer) { ", $($Session.Source.Computer)" }))." } else { "Copied logs of $(Get-DeviceLabel $false): the time zone of the source device is not known. Times are shown as written in the logs, and `"now`" is the last line of the logs." })) }
     $an.Check = Invoke-Source $an 'Package check' { Get-PackageCheck $an }
     if ($v.Status -ne 'FAILED') { $an.Saved = Save-TestResult $an; $an.Solution = Get-Solution $an; return $an }
 
@@ -303,6 +309,7 @@ function Invoke-Analysis {
         $v.Why.Insert(0, "$($b.Log) event $($b.Id): $($b.Message.Substring(0, [math]::Min(300, $b.Message.Length)))")
         $v.Fix.Insert(0, 'Ask the security team for an allow rule for this file (publisher rule if the file is signed), or test on a device without this policy.')
     }
+    elseif ($attempt) { foreach ($o in @($an.Events | Where-Object { $_.Block -and -not $_.Related } | Select-Object -Last 2)) { $v.Why.Add("$($o.Log) event $($o.Id) blocked another program at the same time. It is not counted as the cause (low certainty): $($o.Message.Substring(0, [math]::Min(200, $o.Message.Length)))") } }
     if ($v.Code -and $v.Code.Hex -in '0x87D1041C', '0x87D00324') {
         $topic = 'detection rule'
         foreach ($r in ($an.Rules | Where-Object { $_.Result -eq 'No match' })) { $v.Why.Add("Rule: $($r.Rule). On the device: $($r.Actual)."); if ($r.Hint) { $v.Fix.Insert(0, $r.Hint) } }
@@ -410,7 +417,7 @@ function Invoke-LobAnalysis {
     $codes = [System.Collections.Generic.List[object]]::new()
     $log = if ($fail) { "$($fail.LogFile)" } else { '' }
     if ($log -and (Test-Path -LiteralPath $log)) {
-        $find = Invoke-Source $an 'MSI log' { $text = Read-SharedText $log 8MB; [pscustomobject]@{ F = (Get-MsiFinding $text); Text = $text } }
+        $find = Invoke-Source $an 'MSI log' { $text = Read-InstallerLog $log; [pscustomobject]@{ F = (Get-MsiFinding $text); Text = $text } }
         if ($find) {
             $f = $find.F; $fi = Get-Item -LiteralPath $log
             $errs = @($find.Text -split "`r?`n" | Where-Object { $_ -match '(?i)\b(error|failed|failure|exception|denied|fatal)\b|return value 3' -and $_ -notmatch '(?i)\b(0 errors?|no errors?)\b' }).Count
@@ -458,7 +465,7 @@ function Write-LobResult {
         $codes = [System.Collections.Generic.List[object]]::new()
         $log = if ($fail) { $fail.LogFile } else { '' }
         if ($log -and (Test-Path -LiteralPath $log)) {
-            $f = Get-MsiFinding (Read-SharedText $log 8MB)
+            $f = Get-MsiFinding (Read-InstallerLog $log)
             if ($f.Lines.Count) { Write-Host ''; Write-Host '  FROM THE INSTALLER LOG' -ForegroundColor Cyan; Write-Host "  $log" -ForegroundColor DarkGray; foreach ($l in $f.Lines) { Write-Wrapped $l '    ' } }
             if ($f.Code) { $codes.Add((Get-MsiMessageInfo $f.Code)) }
         }
@@ -501,6 +508,8 @@ function Open-ChangeFolder {
         # A strict App Control policy can block this part. Everything else works without it.
         try { Import-ChangeSource } catch { $script:ChangePath = ''; return "The changes of installations cannot be noted on this device: $($_.Exception.GetBaseException().Message)" }
     }
+    $script:Background = $null; $script:SharedChangePath = ''
+    if ($script:ChangePath) { return Open-Background }
 }
 
 function Save-AppReport {
@@ -554,8 +563,7 @@ function Start-Watch {
     Write-Host ''; Write-Story $state 15
     $done = ''; $pending = ''; $first = $true; $lastResult = $null; $lastFile = ''; $noted = $false
     while ($true) {
-        # Copied logs: "now" is the last line of all logs, not the last line of this app.
-        $now = if ($session.Live) { Get-Date } elseif ($session.LastTime) { $session.LastTime } elseif ($state.LastEntry) { $state.LastEntry } else { Get-Date }
+        $now = Get-SessionNow $session $state
         $verdict = Get-Verdict $state $now
         $sig = "$($verdict.Status)|$($verdict.Stage)|$(if ($verdict.Code) { $verdict.Code.Hex })|$($state.Attempts.Count)|$($state.Detection)"
         # A fresh result waits one more round, so the installer log and the report line are complete.
@@ -651,9 +659,9 @@ if (-not $NoDatabase -and $View -ne 'Window') {
 if ($ShowDatabase) { Write-DatabaseList $AppName; Write-Host ''; return }
 if ($SelfCheck) { Write-SelfCheck (Get-SelfCheck $LogPath $script:ToolRoot -NoInternet:$NoWeb); Write-Host ''; return }
 if ($View -eq 'Window') { Show-ToolWindow $PSCommandPath $PSBoundParameters $AppName; return }
-if ($LogPath.TrimEnd('\') -ne $script:DefaultLogPath) { $LogPath = Resolve-LogPath $LogPath { param($t) Write-Host "  $t" -ForegroundColor DarkGray } }
+if ($LogPath.TrimEnd('\') -ne $script:DefaultLogPath) { try { $LogPath = Resolve-LogPath $LogPath { param($t) Write-Host "  $t" -ForegroundColor DarkGray } } catch { Write-Wrapped "$($_.Exception.Message)" '  ' '' 'Red'; exit 2 } }
 if (-not (Test-Path -LiteralPath $LogPath)) { Write-Host "  Log folder not found: $LogPath" -ForegroundColor Red; Write-Host '  Is the Intune Management Extension installed on this device?'; exit 2 }
-if ($LogPath.TrimEnd('\') -eq $script:DefaultLogPath -and -not (Test-Admin)) { Write-Wrapped 'Running without administrator rights. The log analysis works as usual. Only the Intune status in the registry is missing. The report names every event log that could not be read.' '  ' '' 'Yellow' }
+if ($LogPath.TrimEnd('\') -eq $script:DefaultLogPath -and -not (Test-Admin) -and -not (Get-BackgroundStatus)) { Write-Wrapped 'Running without administrator rights. The log analysis works as usual. Only the Intune status in the registry is missing. The report names every event log that could not be read.' '  ' '' 'Yellow' }
 
 if ($View -eq 'Ask') {
     if ($AppName -or $Once -or -not (Test-Keyboard)) { $View = 'Live' }
@@ -664,14 +672,15 @@ if ($View -eq 'Both') {
     $ownPick = Join-Path $env:LOCALAPPDATA "IntuneAppWatch\pick-$PID.txt"
     $second = New-AnalysisWindow $PSCommandPath $PSBoundParameters $ownPick $AppName; $AppName = ''
 }
-Set-WindowTitle $(if ($View -eq 'App') { 'Intune App Watch - one app' } else { 'Intune App Watch - live list' })
+Set-WindowTitle $(if ($View -eq 'App') { 'one app' } else { 'live list' })
 
 $problem = Open-ChangeFolder
 if ($problem) { Write-Wrapped $problem '  ' '' 'Yellow' }
 # Only one window records: the live list, or the analysis window when it is alone.
 if ($script:ChangePath -and -not $Once -and -not $PickFile -and $LogPath.TrimEnd('\') -eq $script:DefaultLogPath) {
     Write-Host ''; Write-Host '  Getting ready to note all changes of the next installations...' -ForegroundColor DarkGray
-    if (-not (Start-Recorder $script:ChangePath)) { Write-Wrapped 'Windows does not allow to watch the drive. Changes are searched after the installation instead.' '  ' '' 'Yellow' }
+    if (-not (Start-Recording $script:ChangePath)) { Write-Wrapped 'Windows does not allow to watch the drive. Changes are searched after the installation instead.' '  ' '' 'Yellow' }
+    if ($script:Background -and $script:Background.Paused) { Write-Wrapped (Get-PauseText $script:Background) '  ' '' 'Yellow' }
 }
 
 Write-Host ''; Write-Host '  Reading logs...' -ForegroundColor DarkGray

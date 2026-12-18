@@ -68,7 +68,13 @@ function Get-SelfCheck {
         if ($ok) { & $add 'Intune logs' 'Ok' "Readable: $LogPath" } else { & $add 'Intune logs' $(if (Test-Path -LiteralPath $f) { 'Bad' } else { 'Warn' }) $(if (Test-Path -LiteralPath $f) { 'AppWorkload.log is not readable.' } else { 'AppWorkload.log does not exist yet. Intune writes it after the first app check-in.' }) 'Start the tool as administrator, or wait for the next sync.' }
     }
     # Administrator rights
-    if (Test-Admin) { & $add 'Administrator' 'Ok' 'The tool runs as administrator.' } else { & $add 'Administrator' 'Warn' 'Not administrator. Some event logs and the Intune registry keys cannot be read.' 'Start-IntuneAppWatch.cmd starts the tool as administrator.' }
+    $bg = Get-BackgroundStatus
+    if ($bg) {
+        if ($bg.Paused) { & $add 'Recorder' 'Warn' "$(Get-PauseText $bg)" 'It starts again by itself. Or start it now: Settings > Start recorder again.' }
+        elseif ($bg.Active) { & $add 'Recorder' 'Ok' "The background recorder works since $($bg.Started.ToString('yyyy-MM-dd HH:mm')). You do not need administrator rights." }
+        else { & $add 'Recorder' 'Warn' "The background recorder does not work. Last sign: $($bg.Beat.ToString('yyyy-MM-dd HH:mm')), state: $($bg.State)." 'Restart the device. Then look at Logs\IntuneAppWatch-errors.log in the tool folder.' }
+    }
+    if (Test-Admin) { & $add 'Administrator' 'Ok' 'The tool runs as administrator.' } elseif ($bg -and $bg.Active) { & $add 'Administrator' 'Ok' 'Not administrator. The background recorder reads the protected parts.' } else { & $add 'Administrator' 'Warn' 'Not administrator. Some event logs and the Intune registry keys cannot be read.' 'Start-IntuneAppWatch.cmd starts the tool as administrator.' }
     # Event logs
     $bad = @(); $none = @(); $seen = @()
     foreach ($e in $script:EventSources) {

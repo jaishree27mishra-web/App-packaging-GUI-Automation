@@ -221,6 +221,9 @@ function Save-TestResult {
                 $had = & $sql 'SELECT Result, IssueId FROM Attempt WHERE AttemptKey = ?' $attempt
                 & $sql 'INSERT OR IGNORE INTO TestRun (AttemptKey, AppKey, Name, Version, Started, Computer, Result, ExitCode, Minutes, Findings, Stage, Headline) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)' @runRow
                 if ($runRow[9]) { & $sql 'UPDATE TestRun SET Findings = ? WHERE AttemptKey = ? AND Findings = ''''' $runRow[9] $attempt }
+                # The first analysis of a run can be too early: the list of changes is not saved yet. The more complete package check stays.
+                $open = { param($t) [regex]::Matches("$t", '"Status":"Not checked"').Count }; $saved = "$((& $sql 'SELECT CheckTable FROM TestRun WHERE AttemptKey = ?' $attempt).CheckTable)"
+                if ($saved -and $facts.CheckTable -and (& $open $facts.CheckTable) -lt (& $open $saved)) { & $sql 'UPDATE TestRun SET CheckTable = ?, Findings = ? WHERE AttemptKey = ?' $facts.CheckTable $runRow[9] $attempt }
                 foreach ($k in @($facts.Keys)) { if ("$($facts[$k])") { & $sql "UPDATE TestRun SET $k = ? WHERE AttemptKey = ? AND $k = ''" "$($facts[$k])" $attempt } }
                 if ($had) { if ($links) { & $sql 'UPDATE Issue SET Articles = ? WHERE Id = ?' $links $had.IssueId }; return 'This attempt is already in the database.' }
                 & $sql 'INSERT OR IGNORE INTO App (AppKey, Name, FirstTest, LastTest) VALUES (?, ?, ?, ?)' $key $st.Name $start $start

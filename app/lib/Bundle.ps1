@@ -71,6 +71,8 @@ function Get-ZipTarget {
     # Where a file of the ZIP goes, or nothing when the tool does not read it. CCM logs and traces are often more than 500 MB.
     param([string]$Name)
     $n = $Name -replace '/', '\'; $leaf = Split-Path $n -Leaf
+    # The Intune folder of a diagnostics ZIP has a long name. A short one keeps the paths below 260 characters for Windows PowerShell 5.1.
+    if ($n -match '(?i)^(?:.*\\)?[^\\]*IntuneManagementExtension_Logs\\(.+)$') { return "Intune logs\$($Matches[1])" }
     if ($n -match 'IntuneManagementExtension_Logs\\' -or $n -match '(^|\\)(Intune logs|Installer logs|Configuration Manager logs|Event logs)\\') { return $n }
     if ($leaf -match '\.(evtx|reg)$' -or $leaf -in 'Installed programs.csv', 'Information.txt') { return $n }
     if ($n -match 'ccm_logs' -and $leaf -match '^(AppEnforce|AppDiscovery|AppIntentEval)') { return "Configuration Manager logs\$leaf" }
@@ -84,13 +86,16 @@ function Expand-LogZip {
     $root = [IO.Path]::GetFullPath($Dest).TrimEnd('\') + '\'; $z = [IO.Compression.ZipFile]::OpenRead($Zip)
     try {
         $todo = @(foreach ($e in $z.Entries) { if (-not $e.Name) { continue }; $t = Get-ZipTarget $e.FullName; if ($t) { [pscustomobject]@{ Entry = $e; Target = $t } } })
-        $n = 0
+        $n = 0; $skip = 0
         foreach ($x in $todo) {
-            $f = [IO.Path]::GetFullPath((Join-Path $root $x.Target)); $n++
+            $n++; try { $f = [IO.Path]::GetFullPath((Join-Path $root $x.Target)) } catch { $skip++; continue }
             # A name like ..\x would land outside the folder: such a file is skipped.
-            if ($f.StartsWith($root, [StringComparison]::OrdinalIgnoreCase)) { [void][IO.Directory]::CreateDirectory((Split-Path $f)); [IO.Compression.ZipFileExtensions]::ExtractToFile($x.Entry, $f, $true) }
+            # One file that cannot be unpacked (for example a path over 260 characters) does not stop the others.
+            try { if ($f.StartsWith($root, [StringComparison]::OrdinalIgnoreCase)) { [void][IO.Directory]::CreateDirectory((Split-Path $f)); [IO.Compression.ZipFileExtensions]::ExtractToFile($x.Entry, $f, $true) } }
+            catch { $skip++; Write-Verbose "Not unpacked: $($x.Target): $($_.Exception.Message)" }
             if ($Report -and ($n % 10 -eq 0 -or $n -eq $todo.Count)) { & $Report "Unpacking the ZIP: $n of $($todo.Count) files (the other $($z.Entries.Count - $todo.Count) are not needed)" }
         }
+        if ($skip -and $Report) { & $Report "$skip files of the ZIP could not be unpacked, because their path is too long. Unpack the ZIP to a short folder, such as C:\Logs, if a log is missing." }
         [IO.File]::WriteAllText((Join-Path $root '.unpacked'), "$n of $($z.Entries.Count)")
     } finally { $z.Dispose() }
 }
@@ -103,8 +108,11 @@ function Test-CopiedLogFolder {
 function Resolve-LogPath {
     # A ZIP is unpacked to the TEMP folder of the tool (the ZIP itself is never changed). Returns the folder with the Intune logs.
     param([string]$Path, [scriptblock]$Report)
-    if (-not $Path -or -not (Test-Path -LiteralPath $Path)) { return $Path }
-    $item = Get-Item -LiteralPath $Path
+    if (-not $Path) { return $Path }
+    $long = 'The path of the logs is longer than 260 characters. Windows PowerShell 5.1 cannot read it. Copy the logs to a short folder, such as C:\Logs, or start the tool in PowerShell 7.'
+    if ($PSVersionTable.PSVersion.Major -lt 6 -and $Path -notlike '\\?\*' -and $Path.Length -ge 248) { throw $long }
+    try { if (-not (Test-Path -LiteralPath $Path)) { return $Path }; $item = Get-Item -LiteralPath $Path -ErrorAction Stop }
+    catch [IO.PathTooLongException] { throw $long }
     if (-not $item.PSIsContainer -and $item.Extension -ieq '.zip') {
         # Size and time name the ZIP. A hash of the whole file takes long for a large ZIP.
         $dest = Join-Path (Get-ZipRoot) ('{0}-{1:x}-{2:x}' -f ($item.BaseName -replace '[^\w\-]', '_'), $item.Length, $item.LastWriteTimeUtc.Ticks)
@@ -139,6 +147,7 @@ function Get-PackageEvent {
             $msg = "$($e.Message)" -replace '\s+', ' '; $block = $e.Id -in 8004, 8007, 8029, 8022, 8025, 3077, 3033; $audit = $e.Id -in 8003, 8006, 8028, 8021, 3076
             if (-not $block -and -not $audit -and [int]$e.Level -notin 1, 2, 3) { continue }
             $rel = [bool]($keys | Where-Object { $msg.IndexOf($_, [StringComparison]::OrdinalIgnoreCase) -ge 0 }) -or (Get-TokenScore $tokens $msg) -ge 0.5
+            if ($block -or $audit) { $rel = Test-OwnBlock $msg $State }
             [pscustomobject]@{ Time = $e.TimeCreated; Log = "$($f.BaseName) (from the collected package)"; Id = $e.Id; Level = "$($e.LevelDisplayName)"; Provider = "$($e.ProviderName)"; Data = @(); Message = $msg; Related = $rel; Block = $block; Audit = $audit }
         }
     }
@@ -170,15 +179,36 @@ function Get-PackageProgram {
 #endregion
 
 function Get-SourceInfo {
-    # Copied logs from "Download logs": Information.txt next to the logs names the time zone and the computer of the source device.
+    # Which device copied logs come from: Information.txt of "Download logs" names the computer and the time zone,
+    # the name of an Intune diagnostics ZIP (DiagLogs-<device>-<time>Z) names the computer and the day, else the newest event of an event log names the computer.
     param([string]$Path)
+    $o = [pscustomobject]@{ TimeZone = ''; Computer = ''; Collected = $null }
     foreach ($d in @($Path, (Split-Path $Path -Parent)) | Where-Object { $_ }) {
         $f = Join-Path $d 'Information.txt'; if (-not (Test-Path -LiteralPath $f)) { continue }
-        $t = [IO.File]::ReadAllText($f); $o = [pscustomobject]@{ TimeZone = ''; Computer = '' }
+        $t = [IO.File]::ReadAllText($f)
         if ($t -match '(?m)^Time zone:\s*(.+?)\s*$') { $o.TimeZone = $Matches[1] }; if ($t -match '(?m)^Computer:\s*(.+?)\s*$') { $o.Computer = $Matches[1] }
-        return $o
+        if ($t -match '(?m)^Saved:\s*(\d{4}-\d\d-\d\d)') { $o.Collected = [datetime]::ParseExact($Matches[1], 'yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture) }
+        break
     }
-    return [pscustomobject]@{ TimeZone = ''; Computer = '' }
+    if (-not $o.Computer -and $Path -match '(?i)(?:^|\\)DiagLogs-([^\\]+)-(\d{8})T\d{6}Z') {
+        $o.Computer = $Matches[1]; $day = [datetime]::MinValue
+        if ([datetime]::TryParseExact($Matches[2], 'yyyyMMdd', [Globalization.CultureInfo]::InvariantCulture, 'None', [ref]$day)) { $o.Collected = $day }
+    }
+    if (-not $o.Computer) {
+        foreach ($f in @(Get-ChildItem -LiteralPath (Get-CollectedRoot $Path) -Recurse -File -Filter '*.evtx' -Depth 3 -ErrorAction SilentlyContinue | Sort-Object Length -Descending | Select-Object -First 3)) {
+            try { $o.Computer = "$((Get-WinEvent -Path $f.FullName -MaxEvents 1 -ErrorAction Stop).MachineName)".Split('.')[0] } catch { continue }
+            if ($o.Computer) { break }
+        }
+    }
+    return $o
+}
+
+function Get-DeviceLabel {
+    # Name of the device that the logs on the screen come from. $Live is true for the logs of this computer.
+    param([bool]$Live = (-not $script:SourceInfo))
+    if ($Live) { return $env:COMPUTERNAME }
+    if ($script:SourceInfo -and $script:SourceInfo.Computer) { return $script:SourceInfo.Computer }
+    return 'unknown device'
 }
 
 function Save-LogFolder {
@@ -221,12 +251,12 @@ function Save-LogFolder {
     $os = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -ErrorAction SilentlyContinue
     $ime = Get-UninstallEntry | Where-Object { $_.Name -eq 'Microsoft Intune Management Extension' } | Select-Object -First 1
     $v = if ($Analysis) { $Analysis.Verdict }
-    $info = @("Intune App Watch $script:ToolVersion by $script:Author", '', "App:            $Name"
+    $info = @("$script:ToolName $script:ToolVersion", '', "App:            $Name"
         "Installed by:   $(if ($Analysis) { Get-AppSource $Analysis.State.Policy } else { 'Intune (MSI line-of-business app)' })"
         if ($v) { "Result:         $($v.Status) - $($v.Headline)"; if ($v.Code) { "Code:           $($v.Code.Display)" }; "App ID:         $($Analysis.State.Id)" }
         "Saved:          $((Get-Date).ToString('yyyy-MM-dd HH:mm:ss'))"
         if ($Session.Live) { "Time zone:      $((Get-TimeZone).Id), UTC$((Get-Date).ToString('zzz'))"; "Computer:       $env:COMPUTERNAME"; "Windows:        $($os.DisplayVersion), build $($os.CurrentBuild).$($os.UBR)"; "Intune agent:   $(if ($ime) { $ime.Version } else { 'not found' })"; "Administrator:  $(if (Test-Admin) { 'yes' } else { 'no' })"; "Logs of:        the last $days days" }
-        else { "Logs from:      $($Session.Path)" }
+        else { if ((Get-DeviceLabel $false) -ne 'unknown device') { "Computer:       $(Get-DeviceLabel $false)" }; "Logs from:      $($Session.Path)" }
         if ($Text) { ''; $Text }
         if ($Analysis) { ''; 'What was checked:'; foreach ($x in (Get-CheckedList $Analysis $Analysis.Changes)) { "- $($x.Area): $($x.Text)$(if ($x.Detail) { " ($($x.Detail))" })" } }
         if ($miss.Count) { ''; "Not included$(if ($Session.Live -and -not (Test-Admin)) { ' (start the tool as administrator to get everything)' }):"; $miss | ForEach-Object { "- $_" } }

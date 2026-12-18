@@ -54,7 +54,7 @@ function Get-DownloadProgress {
 
 function New-LiveList {
     param($Session, [int]$Days = 7)
-    $live = [pscustomobject]@{ Session = $Session; Rows = @{}; Next = 1; Days = $Days; EventFrom = (Get-Date).AddDays(-$Days); SeenEvents = @{}; Installed = $null; LobName = @{}; SlowCheck = [datetime]::MinValue; Typed = ''; Note = ''; Admin = (Test-Admin); Tick = 0
+    $live = [pscustomobject]@{ Session = $Session; Rows = @{}; Next = 1; Days = $Days; EventFrom = (Get-Date).AddDays(-$Days); SeenEvents = @{}; Installed = $null; LobName = @{}; SlowCheck = [datetime]::MinValue; Typed = ''; Note = ''; Admin = [bool](Test-IntuneStatus); Tick = 0
         Feed = ([System.Collections.Generic.List[object]]::new()); FeedPos = @{}; FeedCheckin = $null }
     [void](Update-LiveList $live -First)
     return $live
@@ -201,7 +201,7 @@ function Update-LiveList {
         $s.NewApps.Clear()
     }
     foreach ($row in $Live.Rows.Values) { if ($row.Kind -eq 'Win32' -and $row.Status -in 'IN PROGRESS', 'NEW') { $todo[$row.Key] = $true } }
-    $now = if ($s.Live) { Get-Date } elseif ($s.LastTime) { $s.LastTime } else { Get-Date }
+    $now = Get-SessionNow $s $null
 
     if ($s.Live) {
         $loading = @($todo.Keys | Where-Object { $d = (Get-AppState $s $_).Download; $d -and $d.Percent -lt 100 -and -not $d.Error -and $now -lt $d.Start.AddHours(2) })
@@ -249,7 +249,7 @@ function Get-LiveHead {
     param($Live, [int]$Width = 120)
     $w = [math]::Max(70, [math]::Min(170, $Width - 1)); $s = $Live.Session
     $right = "$('|/-\'[$Live.Tick % 4])  $((Get-Date).ToString('HH:mm:ss'))"
-    return , @(@{ T = '  Intune App Watch'; C = 'White' }, @{ T = " by $script:Author  "; C = 'Magenta' }, @{ T = (Limit-Text $(if ($s.Live) { 'WATCHING all apps' } else { 'WATCHING copied logs' }) ($w - 25 - $script:Author.Length - $right.Length)); C = 'Green' }, @{ T = $right; C = 'Green' })
+    return , @(@{ T = "  $script:ToolName  "; C = 'White' }, @{ T = (Limit-Text $(if ($s.Live) { 'WATCHING all apps' } else { "COPIED LOGS of $(Get-DeviceLabel $false)" }) ($w - 5 - $script:ToolName.Length - $right.Length)); C = 'Green' }, @{ T = $right; C = 'Green' })
 }
 
 function Get-LiveScreen {

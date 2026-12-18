@@ -34,10 +34,10 @@ Describe 'Error codes' {
 Describe 'Name on every screen' {
     It 'is in the live header at every width, and the line still fits' -ForEach @(@{ W = 60 }, @{ W = 80 }, @{ W = 120 }, @{ W = 220 }) {
         $l = [pscustomobject]@{ Session = [pscustomobject]@{ Live = $true }; Tick = 1 }; $h = @(Get-LiveHead $l $W); $x = -join $h.T
-        $x | Should -Match 'Intune App Watch by Jaishree'; $x | Should -Match 'WATCHING all apps'; $x | Should -Match '\d\d:\d\d:\d\d$'; $x.Length | Should -BeLessOrEqual ([math]::Max(70, [math]::Min(170, $W - 1)))
+        $x | Should -Match '^  Intune App Log Analyzer\+AI  '; $x | Should -Not -Match 'Jaishree'; $x | Should -Match 'WATCHING all apps'; $x | Should -Match '\d\d:\d\d:\d\d$'; $x.Length | Should -BeLessOrEqual ([math]::Max(70, [math]::Min(170, $W - 1)))
     }
-    It 'is at the beginning of the window title, also after another program changed it' { $old = $TitleText; Set-WindowTitle 'Intune App Watch - one app'; $script:TitleText | Should -Be 'Jaishree - Intune App Watch - one app'; Set-WindowTitle; $script:TitleText | Should -Be 'Jaishree - Intune App Watch - one app'; $script:TitleText = $old }
-    It 'stays at the top of every report' { $h = Get-ReportHead 'x'; $h | Should -Match '\.by\{position:sticky;top:0'; $h | Should -Match '<div class="by">Intune App Watch by <b>Jaishree</b></div>' }
+    It 'is at the beginning of the window title, also after another program changed it' { $old = $TitleText; Set-WindowTitle 'one app'; $script:TitleText | Should -Be 'Intune App Log Analyzer+AI - one app'; Set-WindowTitle; $script:TitleText | Should -Be 'Intune App Log Analyzer+AI - one app'; $script:TitleText = $old }
+    It 'stays at the top of every report' { $h = Get-ReportHead 'x'; $h | Should -Match '\.by\{position:sticky;top:0'; $h | Should -Match '<div class="by">Intune App Log Analyzer\+AI</div>' }
 }
 
 Describe 'Windows notifications' {
@@ -66,15 +66,15 @@ Describe 'Windows notifications' {
 }
 
 Describe 'Feedback by e-mail' {
-    It 'writes a mail to Jaishree without names of the computer or user' {
-        $m = Get-FeedbackMail 'Idea' '  A dark & light mode?  '; $m.To | Should -Be 'jaishree-singh@hcl.com'; $m.Subject | Should -Be 'Intune App Watch feedback: Idea'; $m.Body | Should -Match '^A dark & light mode\?'
+    It 'writes a mail to the developer without names of the computer or user' {
+        $m = Get-FeedbackMail 'Idea' '  A dark & light mode?  '; $m.To | Should -Be 'jaishree-singh@hcl.com'; $m.Subject | Should -Be 'Intune App Log Analyzer+AI feedback: Idea'; $m.Body | Should -Match '^A dark & light mode\?'
         $m.Body | Should -Not -Match ([regex]::Escape($env:COMPUTERNAME)); $m.Body | Should -Not -Match ([regex]::Escape($env:USERNAME))
     }
     It 'cannot be changed by the text' {
         $l = ConvertTo-MailLink (Get-FeedbackMail 'Problem' "x&cc=a@b.example?bcc=c@d.example`" & calc `n second"); ($l -split '[?&]').Count | Should -Be 3; $l | Should -Match '^mailto:jaishree-singh@hcl\.com\?subject=[^&"\s]+&body=[^&"\s]+$'; $l | Should -Match '%0D%0A'
     }
     It 'stays short enough for Windows and keeps the last line' {
-        $l = ConvertTo-MailLink (Get-FeedbackMail 'Problem' (([string][char]0x00E4) * 1500)); $l.Length | Should -BeLessOrEqual 1950; [uri]::UnescapeDataString($l) | Should -Match 'Intune App Watch \d'
+        $l = ConvertTo-MailLink (Get-FeedbackMail 'Problem' (([string][char]0x00E4) * 1500)); $l.Length | Should -BeLessOrEqual 1950; [uri]::UnescapeDataString($l) | Should -Match 'Intune App Log Analyzer\+AI \d'
     }
 }
 
@@ -132,7 +132,7 @@ Describe 'Download logs' {
     }
     It 'puts everything in one new folder' {
         Split-Path $res.Path | Should -Be "$base\desk"; Split-Path $res.Path -Leaf | Should -Match '^Contoso_Reader_1\.0_x_logs_\d{8}-\d{6}$'
-        Get-Content "$($res.Path)\Report.html" -Raw | Should -Match 'Contoso Reader 1\.0'; Get-Content "$($res.Path)\Information.txt" -Raw | Should -Match '(?s)Jaishree.*FAILED.*Not included'
+        Get-Content "$($res.Path)\Report.html" -Raw | Should -Match 'Contoso Reader 1\.0'; Get-Content "$($res.Path)\Information.txt" -Raw | Should -Match '(?s)^Intune App Log Analyzer\+AI \d.*FAILED.*Not included'
     }
     It 'copies a log that Intune is writing to, byte by byte' { (Get-FileHash "$($res.Path)\Intune logs\AppWorkload.log").Hash | Should -Be (Get-FileHash "$base\logs\AppWorkload.log").Hash }
     It 'takes the installer logs of this app only' { (Get-ChildItem "$($res.Path)\Installer logs").Name | Should -Be 'Contoso_Reader_1.0_Install.log' }
@@ -197,11 +197,11 @@ Describe 'Graphical window' {
             Send-Job 'SelfCheck' ''; & $wait { $u.AppName.Text -eq 'Self-check' } | Should -BeTrue; @($u.Body.ItemsSource)[0].Lines.Count | Should -Be 8
             Send-Job 'Overview' ''; & $wait { $u.AppName.Text -eq 'Device overview' } | Should -BeTrue; $u.PageBar.Visibility | Should -Be 'Visible'; $u.Tabs.Visibility | Should -Be 'Collapsed'
             Show-App $AppA; & $wait { $u.Detail } | Should -BeTrue
-            Show-FeedbackPage; $u.FeedbackBar.Visibility | Should -Be 'Visible'; $u.AppName.Text | Should -Be 'Feedback'; $u.Headline.Text | Should -Match 'jaishree-singh@hcl\.com'; $u.Tabs.Visibility | Should -Be 'Collapsed'
+            Show-FeedbackPage; $u.FeedbackBar.Visibility | Should -Be 'Visible'; $u.AppName.Text | Should -Be 'Feedback'; $u.Headline.Text | Should -Be 'Goes to the developer by e-mail'; $u.Tabs.Visibility | Should -Be 'Collapsed'
             Mock Send-Feedback { $script:SentKind = $Kind; $true }; Submit-Feedback; Should -Invoke Send-Feedback -Times 0 -Exactly; $u.FeedbackText.Text = 'Nice'; $u.KindPraise.IsChecked = $true; Submit-Feedback; Should -Invoke Send-Feedback -Times 1 -Exactly; $script:SentKind | Should -Be 'Praise'
             Show-App $AppA; $u.FeedbackBar.Visibility | Should -Be 'Collapsed'; $u.Tabs.Visibility | Should -Be 'Visible'
             foreach ($look in 'Light', 'Dark', 'Contrast') { Set-WindowLook $look; $win.Resources['Ink'] | Should -Not -BeNullOrEmpty }
-            $u.Author.Text | Should -Be 'Jaishree'; $u.Author.Parent.IsVisible | Should -BeTrue; $win.Title | Should -Match '^Jaishree'
+            $u.ToolName.IsVisible | Should -BeTrue; $win.Title | Should -Match '\(copied logs\) - Intune App Log Analyzer\+AI$'
             $u.Problems.Count | Should -Be 0 -Because ($u.Problems -join '; ')
         } finally { $win.Close(); Stop-ToolWindow; $env:LOCALAPPDATA = $old }
         @($u.Workers | Where-Object { -not $_.Handle.IsCompleted }).Count | Should -Be 0 -Because 'both workers stop with the window'
@@ -545,19 +545,20 @@ Describe 'Local AI with Foundry Local 0.14 (lists as JSON, the old addresses are
         Mock Read-Host { $script:asked += "$Prompt"; foreach ($k in $script:answers.Keys) { if ("$Prompt" -like "*$k*") { return $script:answers[$k] } }; '' }
         Mock Invoke-LocalApi { if ($Url -notlike '*/v1/chat/completions') { throw 'Status 404' }; $m = (ConvertFrom-Json $Body).model; $script:posted += $m; if ($script:says[$m] -eq 'SLOW') { throw [TimeoutException]::new('elapsing') }; (@{ choices = @(@{ message = @{ content = $script:says[$m] } }) } | ConvertTo-Json -Depth 5) }
     }
-    It 'finds a downloaded model without a saved choice, by its full name' { $script:says[$GpuId] = 'Ready.'; $f = Find-LocalAi '' ''; $f.Model | Should -Be $GpuId; $f.Url | Should -Be 'http://127.0.0.1:53028/v1/chat/completions'; "$ran" | Should -Not -Match 'model load' }
+    It 'finds a downloaded model without a saved choice, by its full name' { $script:cache = @((New-Variant $CpuId 'Cpu' -Loaded $true)); $script:says[$CpuId] = 'Ready.'; $f = Find-LocalAi '' ''; $f.Model | Should -Be $CpuId; $f.Url | Should -Be 'http://127.0.0.1:53028/v1/chat/completions'; "$ran" | Should -Not -Match 'model load' }
     It 'never uses a model that is only in the catalog' { $script:cache = @(); Find-LocalAi '' '' | Should -BeNullOrEmpty; $posted.Count | Should -Be 0; (Invoke-LocalQuestion $null 'x').Problem | Should -Match 'No local AI model' }
     It 'skips a model for speech' { $script:cache = @((New-Variant 'whisper-tiny-cpu:4' 'Cpu' 'whisper-tiny' -Type 'Speech')); Find-LocalAi '' '' | Should -BeNullOrEmpty; $posted.Count | Should -Be 0 }
-    It 'notices unreadable text and takes the version for the processor' {
-        [void](Find-LocalAi '' ''); Get-LocalAiAvoid | Should -Be $GpuId; "$($ran -join ';')" | Should -Match "model unload $([regex]::Escape($GpuId))"
+    It 'notices unreadable text and takes another model' {
+        $other = 'qwen2.5-1.5b-instruct-generic-cpu:4'; $script:says[$CpuId] = 'LOIGEDUNKIGLORS GUIDIN'; $script:says[$other] = 'READY'; $script:cache = @((New-Variant $CpuId 'Cpu' -Loaded $true))
+        [void](Find-LocalAi '' ''); Get-LocalAiAvoid | Should -Be $CpuId; "$($ran -join ';')" | Should -Match "model unload $([regex]::Escape($CpuId))"
         # The bad version is remembered, also in a new window.
-        $script:cache += New-Variant $CpuId 'Cpu'; $script:LocalAiChecked = @{}; $script:posted = @(); (Find-LocalAi '' '').Model | Should -Be $CpuId; $posted | Should -Not -Contain $GpuId
-        "$($ran -join ';')" | Should -Match "model load $([regex]::Escape($CpuId))"
+        $script:cache += New-Variant $other 'Cpu' 'qwen2.5-1.5b'; $script:LocalAiChecked = @{}; $script:posted = @(); (Find-LocalAi '' '').Model | Should -Be $other; $posted | Should -Not -Contain $CpuId
+        "$($ran -join ';')" | Should -Match "model load $([regex]::Escape($other))"
     }
-    It 'says the real reason when only the unreadable version is there' { $x = Find-LocalAi '' ''; $x | Should -BeNullOrEmpty; $p = (Invoke-LocalQuestion $x 'x').Problem; $p | Should -Match 'unreadable text'; $p | Should -Match 'AI settings'; $p | Should -Not -Match 'No local AI model' }
-    It 'does not call a slow model unreadable' { $script:says[$GpuId] = 'SLOW'; (Invoke-LocalQuestion (Find-LocalAi '' '') 'x').Problem | Should -Match 'did not answer the short test'; $script:says[$GpuId] = 'READY'; (Find-LocalAi '' '').Model | Should -Be $GpuId }
-    It 'tests a model only once in a window' { $script:says[$GpuId] = 'READY'; [void](Find-LocalAi '' ''); [void](Find-LocalAi '' ''); $posted.Count | Should -Be 1 }
-    It 'accepts a model that thinks first' { $script:says[$GpuId] = '<think> Okay, the user'; (Find-LocalAi '' '').Model | Should -Be $GpuId }
+    It 'says the real reason when only an unreadable model is there' { $script:cache = @((New-Variant $CpuId 'Cpu' -Loaded $true)); $script:says[$CpuId] = 'LOIGEDUNKIGLORS GUIDIN'; $x = Find-LocalAi '' ''; $x | Should -BeNullOrEmpty; $p = (Invoke-LocalQuestion $x 'x').Problem; $p | Should -Match 'unreadable text'; $p | Should -Match 'AI settings'; $p | Should -Not -Match 'No local AI model' }
+    It 'does not call a slow model unreadable' { $script:cache = @((New-Variant $CpuId 'Cpu' -Loaded $true)); $script:says[$CpuId] = 'SLOW'; (Invoke-LocalQuestion (Find-LocalAi '' '') 'x').Problem | Should -Match 'did not answer the short test'; $script:says[$CpuId] = 'READY'; (Find-LocalAi '' '').Model | Should -Be $CpuId }
+    It 'tests a model only once in a window' { $script:cache = @((New-Variant $CpuId 'Cpu' -Loaded $true)); [void](Find-LocalAi '' ''); [void](Find-LocalAi '' ''); $posted.Count | Should -Be 1 }
+    It 'accepts a model that thinks first' { $script:cache = @((New-Variant $CpuId 'Cpu' -Loaded $true)); $script:says[$CpuId] = '<think> Okay, the user'; (Find-LocalAi '' '').Model | Should -Be $CpuId }
     It 'offers only the version for the processor, with its size' { $o = @(Get-ModelOffer 'http://127.0.0.1:53028' ([pscustomobject]@{ Memory = 32 }) 'C:\x\foundry.exe'); $o.Count | Should -Be 1; $o[0].Id | Should -Be $CpuId; Get-SizeText $o[0] | Should -Be '4.8 GB' }
     It 'prefers the version for the processor, also when the other one is in memory' { $script:cache = @((New-Variant $GpuId 'Gpu' -Loaded $true), (New-Variant $CpuId 'Cpu')); (Find-LocalAi '' '').Model | Should -Be $CpuId; $posted | Should -Not -Contain $GpuId }
     It 'changes the model: a new choice replaces the old one' {

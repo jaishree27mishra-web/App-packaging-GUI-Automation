@@ -133,7 +133,7 @@ function ConvertFrom-ConsoleText {
     $title = 'Result'; $lines = [System.Collections.Generic.List[object]]::new(); $skip = $true
     foreach ($t in $rows) {
         if ($t -match '^=+$') { $skip = -not $skip; $lines.Clear(); continue }
-        if (-not $t.Trim() -or $t -match 'Intune App Watch') { continue }
+        if (-not $t.Trim() -or $t -match 'Intune App (Watch|Log Analyzer)') { continue }
         if ($t -cmatch '^  [A-Z][A-Z ()]{6,}$') { New-Block $title $lines.ToArray(); $lines.Clear(); $title = $t.Trim().Substring(0, 1) + $t.Trim().Substring(1).ToLowerInvariant(); continue }
         $x = $t.Trim()
         if ($x -match '^https://\S+$' -and $lines.Count) { $lines[$lines.Count - 1].Url = $x; $lines[$lines.Count - 1].HasUrl = $true }
@@ -159,7 +159,7 @@ function Get-LiveDetail {
         return [pscustomobject]@{ Key = $Key; Msi = $true; Name = $row.Name; Status = $row.Status; Headline = $row.Text; Meta = 'MSI line-of-business app'; Percent = 0; Blocks = @(); Story = @(Get-StoryBlock $line); Final = $row.Status -in 'SUCCESS', 'FAILED'; Core = $core; Sig = $core; Ran = $row.Events.Count -gt 0; Last = $row.Time }
     }
     $s = $Live.Session; if (-not $s.Policies[$Key]) { return }
-    $st = Get-AppState $s $Key; $now = if ($s.Live) { Get-Date } elseif ($st.LastEntry) { $st.LastEntry } else { Get-Date }
+    $st = Get-AppState $s $Key; $now = Get-SessionNow $s $st
     $v = Get-Verdict $st $now; $a = if ($st.Attempts.Count) { $st.Attempts[$st.Attempts.Count - 1] } else { $null }
     $meta = @(Get-IntentText $st.Policy); $c = [Globalization.CultureInfo]::InvariantCulture
     if ($a -and $a.Start) { $meta += "started $($a.Start.ToString('d MMM HH:mm', $c))"; if ($v.To -and $v.Final) { $min = ($v.To - $a.Start).TotalMinutes; if ($min -ge 0 -and $min -lt 1440) { $meta += $(if ($min -lt 1) { 'took less than a minute' } else { "took $([int][math]::Round($min)) min" }) } } }
@@ -192,11 +192,12 @@ function Invoke-LiveWorker {
         $Shared.LogPath = $script:LogPath
         $note = Open-ChangeFolder; if ($note) { Send-Window $Shared 'Note' $note }
         $real = $LogPath.TrimEnd('\') -eq $script:DefaultLogPath
-        if ($script:ChangePath -and $real -and -not (Start-Recorder $script:ChangePath)) { Send-Window $Shared 'Note' 'Windows does not allow to watch the drive. Changes are searched after the installation instead.' }
+        if ($script:ChangePath -and $real -and -not (Start-Recording $script:ChangePath)) { Send-Window $Shared 'Note' 'Windows does not allow to watch the drive. Changes are searched after the installation instead.' }
         # With copied logs the second worker starts after the list is shown, so the two do not read the same logs at the same time.
-        $Shared.ChangePath = $script:ChangePath; $Shared.Recorder = $script:Recorder; $Shared.Ready = $real
+        $Shared.ChangePath = $script:ChangePath; $Shared.SharedChangePath = $script:SharedChangePath; $Shared.Background = $script:Background; $Shared.Recorder = $script:Recorder; $Shared.Ready = $real
         $mb = if ($real) { '' } else { ' ({0:n0} MB)' -f ((@(Get-ChildItem -LiteralPath $LogPath -File -ErrorAction SilentlyContinue) | Measure-Object Length -Sum).Sum / 1MB) }
         Send-Window $Shared 'Step' "Reading the Intune logs$mb"
+        if (-not $real) { Send-Window $Shared 'Source' (Get-SourceInfo $LogPath) }
         $since = Get-Date; $live = New-LiveList (New-Session $LogPath $LookbackDays) $LookbackDays; [GC]::Collect(); $Shared.Ready = $true
         $known = -1; $rowSig = ''; $sent = ''; $core = @{}; $first = $true
         while (-not $Shared.Stop) {
@@ -227,7 +228,7 @@ function Invoke-LiveWorker {
             }
         }
     } catch { Send-Window $Shared 'Broken' $_.Exception.GetBaseException().Message }
-    finally { if ($script:Recorder) { Stop-Recorder } }
+    finally { Stop-Recorder }
 }
 
 function New-SolutionMessage {
@@ -277,7 +278,7 @@ function Invoke-DeepJob {
         } else {
             # The analysis on the screen. While the app is still running there is none, so it is made now.
             $st = Get-AppState $s $key
-            $an = if ($have -and $have.Core -eq $Job.Text) { $have.An } else { Invoke-Analysis $s $st (Get-Verdict $st $(if ($s.Live) { Get-Date } elseif ($st.LastEntry) { $st.LastEntry } else { Get-Date })) }
+            $an = if ($have -and $have.Core -eq $Job.Text) { $have.An } else { Invoke-Analysis $s $st (Get-Verdict $st (Get-SessionNow $s $st)) }
             if ($an.Verdict.Final -and -not $an.Changes -and $script:ChangePath -and $s.Live -and $an.State.Attempts.Count) { $an.Changes = Find-ChangeRecord $script:ChangePath $key $an.State.Attempts[$an.State.Attempts.Count - 1].Start }
             $r = Save-LogFolder $s $st.Name $an '' @() $LogFolder
         }
@@ -294,7 +295,7 @@ function Invoke-DeepJob {
             $Cache[$key] = [pscustomobject]@{ An = $an; Core = $Job.Text }
             Send-Window $Shared 'Solution' (New-SolutionMessage $key $Job.Text $an 'Done'); return
         }
-        $st = Get-AppState $s $key; $now = if ($s.Live) { Get-Date } elseif ($st.LastEntry) { $st.LastEntry } else { Get-Date }
+        $st = Get-AppState $s $key; $now = Get-SessionNow $s $st
         # The logs are shown at once, then the articles, then the AI answer.
         $deepShared = $Shared; $deepKey = $key; $deepCore = $Job.Text
         $an = Invoke-Analysis $s $st (Get-Verdict $st $now) -OnStep { param($name, $x) Send-Window $deepShared 'Solution' (New-SolutionMessage $deepKey $deepCore $x $name) }
@@ -311,7 +312,7 @@ function Invoke-DeepJob {
         $p = if ($have.An.Ai -and $have.An.Ai.Prompt) { $have.An.Ai.Prompt } else { New-AiPrompt $have.An (Get-RedactionList $RedactWord $have.An.State.Name) }
         $f = Join-Path $ReportPath "What was sent to the AI - $(Get-SafeName $have.An.State.Name) $((Get-Date).ToString('yyyyMMdd-HHmmss')).txt"
         $head = if ($have.An.Ai -and $have.An.Ai.Prompt) { "Sent to $($have.An.Ai.Engine) $($have.An.Ai.Model)".Trim() } else { 'Not sent yet. This is what Ask AI would send' }
-        [IO.File]::WriteAllText($f, "$head. Intune App Watch by $script:Author.`r`n`r`n$p", (New-Object Text.UTF8Encoding $true)); Send-Window $Shared 'Open' $f; return
+        [IO.File]::WriteAllText($f, "$head. $script:ToolName.`r`n`r`n$p", (New-Object Text.UTF8Encoding $true)); Send-Window $Shared 'Open' $f; return
     }
     elseif ($Job.Kind -eq 'CmdAi' -and $have) {
         # Button "AI suggestion" in the tab Commands. The answer is shown in the tab, marked as not verified.
@@ -321,7 +322,7 @@ function Invoke-DeepJob {
     elseif ($Job.Kind -eq 'CmdSave') {
         if ($key -match '^\{') { Send-Window $Shared 'Note' 'MSI line-of-business apps have no commands in Intune. Use Download logs.'; return }
         # Normally the analysis on the screen. Without one it is made now.
-        $an = if ($have) { $have.An } else { $st = Get-AppState $s $key; Invoke-Analysis $s $st (Get-Verdict $st $(if ($s.Live) { Get-Date } elseif ($st.LastEntry) { $st.LastEntry } else { Get-Date })) }
+        $an = if ($have) { $have.An } else { $st = Get-AppState $s $key; Invoke-Analysis $s $st (Get-Verdict $st (Get-SessionNow $s $st)) }
         $r = Save-CommandFolder $an $LogFolder $(if ($have -and $have.PSObject.Properties['CmdAi']) { $have.CmdAi }) ([bool]$s.Live)
         Send-Window $Shared 'Open' $r.Path
         Send-Window $Shared 'Note' "Saved: $(Split-Path $r.Path -Leaf)$(if ($r.Missing.Count) { '. Read me.txt says what could not be saved.' })"; return
@@ -329,7 +330,7 @@ function Invoke-DeepJob {
     elseif ($Job.Kind -eq 'CmdPrompt' -and $have) {
         $p = if ($have.PSObject.Properties['CmdAi'] -and $have.CmdAi) { $have.CmdAi.Prompt } else { New-CommandAiPrompt $have.An (Get-RedactionList $RedactWord $have.An.State.Name) }
         $f = Join-Path $ReportPath "Commands sent to the AI - $(Get-SafeName $have.An.State.Name) $((Get-Date).ToString('yyyyMMdd-HHmmss')).txt"
-        [IO.File]::WriteAllText($f, "Intune App Watch by $script:Author. Names, addresses and keys are masked.`r`n`r`n$p", (New-Object Text.UTF8Encoding $true)); Send-Window $Shared 'Open' $f; return
+        [IO.File]::WriteAllText($f, "$script:ToolName. Names, addresses and keys are masked.`r`n`r`n$p", (New-Object Text.UTF8Encoding $true)); Send-Window $Shared 'Open' $f; return
     }
     elseif ($Job.Kind -eq 'TestNote' -and $have) {
         $x = try { $Job.Text | ConvertFrom-Json } catch { $null }; $ok = $false
@@ -361,7 +362,7 @@ function Invoke-DeepWorker {
     try {
         while (-not $Shared.Ready -and -not $Shared.Stop) { Start-Sleep -Milliseconds 100 }
         if ($Shared.LogPath) { $script:LogPath = $Shared.LogPath }
-        $script:ChangePath = $Shared.ChangePath; $script:Recorder = $Shared.Recorder
+        $script:ChangePath = $Shared.ChangePath; $script:SharedChangePath = $Shared.SharedChangePath; $script:Background = $Shared.Background; $script:Recorder = $Shared.Recorder
         if (-not $NoDatabase) { $db = Open-ToolDatabase $FixedDatabase; if (-not $db.Ok) { Send-Window $Shared 'Note' "The database cannot be used, results are not saved: $($db.Problem)" } }
         if (-not $ReportPath) { $script:ReportPath = Get-WritableFolder 'Reports' }; $Shared.ReportPath = $ReportPath
         $live = New-LiveList (New-Session $LogPath $LookbackDays) $LookbackDays; $cache = @{}; $job = $null; [GC]::Collect()
@@ -391,13 +392,13 @@ function Start-Worker {
 #region look
 
 $script:Palettes = @{
-    Light = @{ Bg = '#FFFFFF'; Side = '#F6F6F8'; Hover = '#ECECF1'; Pick = '#E4E4F7'; Field = '#FFFFFF'; Line = '#E3E3E9'; Ink = '#1A1A1F'; Dim = '#62626E'; Accent = '#5151CD'; OnAccent = '#FFFFFF'; Good = '#177245'; Bad = '#BF2A45'; Warn = '#8A5800'; Run = '#5151CD'; Thumb = '#C9C9D3' }
-    Dark = @{ Bg = '#18181B'; Side = '#1F1F23'; Hover = '#2A2A30'; Pick = '#33334D'; Field = '#27272C'; Line = '#33333A'; Ink = '#F3F3F6'; Dim = '#A3A3AF'; Accent = '#A5A5FF'; OnAccent = '#18181B'; Good = '#52C98F'; Bad = '#FF8090'; Warn = '#EDB458'; Run = '#A5A5FF'; Thumb = '#4A4A54' }
+    Light = @{ Bg = '#FFFFFF'; Card = '#FAFAFC'; Side = '#F6F6F8'; Hover = '#ECECF1'; Pick = '#E4E4F7'; Field = '#FFFFFF'; Line = '#E3E3E9'; Ink = '#1A1A1F'; Dim = '#62626E'; Accent = '#5151CD'; OnAccent = '#FFFFFF'; Good = '#177245'; Bad = '#BF2A45'; Warn = '#8A5800'; Run = '#5151CD'; Thumb = '#C9C9D3' }
+    Dark = @{ Bg = '#18181B'; Card = '#1E1E22'; Side = '#1F1F23'; Hover = '#2A2A30'; Pick = '#33334D'; Field = '#27272C'; Line = '#33333A'; Ink = '#F3F3F6'; Dim = '#A3A3AF'; Accent = '#A5A5FF'; OnAccent = '#18181B'; Good = '#52C98F'; Bad = '#FF8090'; Warn = '#EDB458'; Run = '#A5A5FF'; Thumb = '#4A4A54' }
 }
 
 $script:WindowXaml = @'
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-    Title="Intune App Watch" Width="1120" Height="740" MinWidth="780" MinHeight="480" WindowStartupLocation="CenterScreen" UseLayoutRounding="True" SnapsToDevicePixels="True"
+    Title="Intune App Log Analyzer+AI" Width="1160" Height="740" MinWidth="780" MinHeight="480" WindowStartupLocation="CenterScreen" UseLayoutRounding="True" SnapsToDevicePixels="True"
     Background="{DynamicResource Bg}" Foreground="{DynamicResource Ink}" FontFamily="Segoe UI Variable Text, Segoe UI" FontSize="14" TextOptions.TextFormattingMode="Ideal">
   <Window.Resources>
     <FontFamily x:Key="Icons">Segoe Fluent Icons, Segoe MDL2 Assets</FontFamily>
@@ -415,25 +416,25 @@ $script:WindowXaml = @'
     </Style>
 
     <Style x:Key="Plain" TargetType="Button">
-      <Setter Property="Foreground" Value="{DynamicResource Ink}"/><Setter Property="FocusVisualStyle" Value="{StaticResource Focus}"/><Setter Property="Cursor" Value="Hand"/><Setter Property="Padding" Value="14,0"/><Setter Property="Height" Value="34"/>
+      <Setter Property="Foreground" Value="{DynamicResource Ink}"/><Setter Property="FocusVisualStyle" Value="{StaticResource Focus}"/><Setter Property="Cursor" Value="Hand"/><Setter Property="Padding" Value="14,0"/><Setter Property="Height" Value="34"/><Setter Property="Background" Value="Transparent"/><Setter Property="BorderBrush" Value="{DynamicResource Line}"/>
       <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="Button">
-        <Border x:Name="B" CornerRadius="8" Background="Transparent" BorderBrush="{DynamicResource Line}" BorderThickness="1"><ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" Margin="{TemplateBinding Padding}"/></Border>
-        <ControlTemplate.Triggers><Trigger Property="IsMouseOver" Value="True"><Setter TargetName="B" Property="Background" Value="{DynamicResource Hover}"/></Trigger><Trigger Property="IsEnabled" Value="False"><Setter Property="Opacity" Value="0.45"/></Trigger></ControlTemplate.Triggers>
+        <Grid x:Name="G" RenderTransformOrigin="0.5,0.5"><Grid.RenderTransform><ScaleTransform/></Grid.RenderTransform><Border CornerRadius="8" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="1"/><Border x:Name="H" CornerRadius="8" Background="{DynamicResource Ink}" Opacity="0"/><ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" Margin="{TemplateBinding Padding}"/></Grid>
+        <ControlTemplate.Triggers><Trigger Property="IsMouseOver" Value="True"><Trigger.EnterActions><BeginStoryboard><Storyboard><DoubleAnimation Storyboard.TargetName="H" Storyboard.TargetProperty="Opacity" To="0.08" Duration="0:0:0.12"/></Storyboard></BeginStoryboard></Trigger.EnterActions><Trigger.ExitActions><BeginStoryboard><Storyboard><DoubleAnimation Storyboard.TargetName="H" Storyboard.TargetProperty="Opacity" To="0" Duration="0:0:0.22"/></Storyboard></BeginStoryboard></Trigger.ExitActions></Trigger><Trigger Property="IsPressed" Value="True"><Trigger.EnterActions><BeginStoryboard><Storyboard><DoubleAnimation Storyboard.TargetName="G" Storyboard.TargetProperty="(UIElement.RenderTransform).(ScaleTransform.ScaleX)" To="0.96" Duration="0:0:0.07"/><DoubleAnimation Storyboard.TargetName="G" Storyboard.TargetProperty="(UIElement.RenderTransform).(ScaleTransform.ScaleY)" To="0.96" Duration="0:0:0.07"/></Storyboard></BeginStoryboard></Trigger.EnterActions><Trigger.ExitActions><BeginStoryboard><Storyboard><DoubleAnimation Storyboard.TargetName="G" Storyboard.TargetProperty="(UIElement.RenderTransform).(ScaleTransform.ScaleX)" To="1" Duration="0:0:0.25"><DoubleAnimation.EasingFunction><BackEase EasingMode="EaseOut"/></DoubleAnimation.EasingFunction></DoubleAnimation><DoubleAnimation Storyboard.TargetName="G" Storyboard.TargetProperty="(UIElement.RenderTransform).(ScaleTransform.ScaleY)" To="1" Duration="0:0:0.25"><DoubleAnimation.EasingFunction><BackEase EasingMode="EaseOut"/></DoubleAnimation.EasingFunction></DoubleAnimation></Storyboard></BeginStoryboard></Trigger.ExitActions></Trigger><Trigger Property="IsEnabled" Value="False"><Setter Property="Opacity" Value="0.45"/></Trigger></ControlTemplate.Triggers>
       </ControlTemplate></Setter.Value></Setter>
     </Style>
     <Style x:Key="Icon" TargetType="Button">
       <Setter Property="Foreground" Value="{DynamicResource Dim}"/><Setter Property="FontFamily" Value="{StaticResource Icons}"/><Setter Property="FontSize" Value="15"/><Setter Property="FocusVisualStyle" Value="{StaticResource Focus}"/><Setter Property="Cursor" Value="Hand"/><Setter Property="Width" Value="34"/><Setter Property="Height" Value="34"/>
       <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="Button">
-        <Border x:Name="B" CornerRadius="8" Background="Transparent"><ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/></Border>
-        <ControlTemplate.Triggers><Trigger Property="IsMouseOver" Value="True"><Setter TargetName="B" Property="Background" Value="{DynamicResource Hover}"/></Trigger></ControlTemplate.Triggers>
+        <Grid x:Name="G" Background="Transparent" RenderTransformOrigin="0.5,0.5"><Grid.RenderTransform><ScaleTransform/></Grid.RenderTransform><Border x:Name="H" CornerRadius="8" Background="{DynamicResource Ink}" Opacity="0"/><ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/></Grid>
+        <ControlTemplate.Triggers><Trigger Property="IsMouseOver" Value="True"><Trigger.EnterActions><BeginStoryboard><Storyboard><DoubleAnimation Storyboard.TargetName="H" Storyboard.TargetProperty="Opacity" To="0.08" Duration="0:0:0.12"/></Storyboard></BeginStoryboard></Trigger.EnterActions><Trigger.ExitActions><BeginStoryboard><Storyboard><DoubleAnimation Storyboard.TargetName="H" Storyboard.TargetProperty="Opacity" To="0" Duration="0:0:0.22"/></Storyboard></BeginStoryboard></Trigger.ExitActions></Trigger><Trigger Property="IsPressed" Value="True"><Trigger.EnterActions><BeginStoryboard><Storyboard><DoubleAnimation Storyboard.TargetName="G" Storyboard.TargetProperty="(UIElement.RenderTransform).(ScaleTransform.ScaleX)" To="0.96" Duration="0:0:0.07"/><DoubleAnimation Storyboard.TargetName="G" Storyboard.TargetProperty="(UIElement.RenderTransform).(ScaleTransform.ScaleY)" To="0.96" Duration="0:0:0.07"/></Storyboard></BeginStoryboard></Trigger.EnterActions><Trigger.ExitActions><BeginStoryboard><Storyboard><DoubleAnimation Storyboard.TargetName="G" Storyboard.TargetProperty="(UIElement.RenderTransform).(ScaleTransform.ScaleX)" To="1" Duration="0:0:0.25"><DoubleAnimation.EasingFunction><BackEase EasingMode="EaseOut"/></DoubleAnimation.EasingFunction></DoubleAnimation><DoubleAnimation Storyboard.TargetName="G" Storyboard.TargetProperty="(UIElement.RenderTransform).(ScaleTransform.ScaleY)" To="1" Duration="0:0:0.25"><DoubleAnimation.EasingFunction><BackEase EasingMode="EaseOut"/></DoubleAnimation.EasingFunction></DoubleAnimation></Storyboard></BeginStoryboard></Trigger.ExitActions></Trigger></ControlTemplate.Triggers>
       </ControlTemplate></Setter.Value></Setter>
     </Style>
     <Style x:Key="TabFocus"><Setter Property="Control.Template"><Setter.Value><ControlTemplate><Rectangle Margin="-9,2,-9,6" RadiusX="7" RadiusY="7" StrokeThickness="1.5" Stroke="{DynamicResource Accent}"/></ControlTemplate></Setter.Value></Setter></Style>
     <Style x:Key="Tab" TargetType="RadioButton">
       <Setter Property="Foreground" Value="{DynamicResource Dim}"/><Setter Property="FocusVisualStyle" Value="{StaticResource TabFocus}"/><Setter Property="Cursor" Value="Hand"/><Setter Property="Margin" Value="0,0,26,0"/>
       <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="RadioButton">
-        <Grid Background="Transparent"><ContentPresenter Margin="0,8,0,12"/><Border x:Name="L" Height="2" CornerRadius="1" VerticalAlignment="Bottom" Background="Transparent"/></Grid>
-        <ControlTemplate.Triggers><Trigger Property="IsMouseOver" Value="True"><Setter Property="Foreground" Value="{DynamicResource Ink}"/></Trigger><Trigger Property="IsChecked" Value="True"><Setter Property="Foreground" Value="{DynamicResource Ink}"/><Setter Property="FontWeight" Value="SemiBold"/><Setter TargetName="L" Property="Background" Value="{DynamicResource Accent}"/></Trigger></ControlTemplate.Triggers>
+        <Grid Background="Transparent"><ContentPresenter Margin="0,8,0,12"/><Border x:Name="L" Height="3" CornerRadius="1.5" VerticalAlignment="Bottom" Background="{DynamicResource Accent}" RenderTransformOrigin="0.5,0.5"><Border.RenderTransform><ScaleTransform ScaleX="0"/></Border.RenderTransform></Border></Grid>
+        <ControlTemplate.Triggers><Trigger Property="IsMouseOver" Value="True"><Setter Property="Foreground" Value="{DynamicResource Ink}"/></Trigger><Trigger Property="IsChecked" Value="True"><Setter Property="Foreground" Value="{DynamicResource Ink}"/><Setter Property="FontWeight" Value="SemiBold"/><Trigger.EnterActions><BeginStoryboard><Storyboard><DoubleAnimation Storyboard.TargetName="L" Storyboard.TargetProperty="(UIElement.RenderTransform).(ScaleTransform.ScaleX)" To="1" Duration="0:0:0.28"><DoubleAnimation.EasingFunction><QuinticEase EasingMode="EaseOut"/></DoubleAnimation.EasingFunction></DoubleAnimation></Storyboard></BeginStoryboard></Trigger.EnterActions><Trigger.ExitActions><BeginStoryboard><Storyboard><DoubleAnimation Storyboard.TargetName="L" Storyboard.TargetProperty="(UIElement.RenderTransform).(ScaleTransform.ScaleX)" To="0" Duration="0:0:0.16"/></Storyboard></BeginStoryboard></Trigger.ExitActions></Trigger></ControlTemplate.Triggers>
       </ControlTemplate></Setter.Value></Setter>
     </Style>
 
@@ -451,7 +452,7 @@ $script:WindowXaml = @'
       <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="TextBox"><Decorator x:Name="PART_ContentHost" Margin="-2,0"/></ControlTemplate></Setter.Value></Setter>
     </Style>
 
-    <Style TargetType="ContextMenu"><Setter Property="FontSize" Value="13.5"/><Setter Property="Foreground" Value="{DynamicResource Ink}"/><Setter Property="HasDropShadow" Value="True"/><Setter Property="Template"><Setter.Value><ControlTemplate TargetType="ContextMenu"><Border Margin="8" Padding="5" CornerRadius="10" Background="{DynamicResource Field}" BorderBrush="{DynamicResource Line}" BorderThickness="1"><ItemsPresenter/></Border></ControlTemplate></Setter.Value></Setter></Style>
+    <Style TargetType="ContextMenu"><Setter Property="FontSize" Value="13.5"/><Setter Property="Foreground" Value="{DynamicResource Ink}"/><Setter Property="HasDropShadow" Value="True"/><Setter Property="Template"><Setter.Value><ControlTemplate TargetType="ContextMenu"><Border x:Name="M" Margin="8" Padding="5" CornerRadius="10" Background="{DynamicResource Field}" BorderBrush="{DynamicResource Line}" BorderThickness="1"><Border.RenderTransform><TranslateTransform/></Border.RenderTransform><ItemsPresenter/></Border><ControlTemplate.Triggers><EventTrigger RoutedEvent="FrameworkElement.Loaded"><BeginStoryboard><Storyboard><DoubleAnimation Storyboard.TargetName="M" Storyboard.TargetProperty="Opacity" From="0" To="1" Duration="0:0:0.14"/><DoubleAnimation Storyboard.TargetName="M" Storyboard.TargetProperty="(UIElement.RenderTransform).(TranslateTransform.Y)" From="-10" To="0" Duration="0:0:0.22"><DoubleAnimation.EasingFunction><QuinticEase EasingMode="EaseOut"/></DoubleAnimation.EasingFunction></DoubleAnimation></Storyboard></BeginStoryboard></EventTrigger></ControlTemplate.Triggers></ControlTemplate></Setter.Value></Setter></Style>
     <Style TargetType="MenuItem"><Setter Property="Foreground" Value="{DynamicResource Ink}"/><Setter Property="Template"><Setter.Value><ControlTemplate TargetType="MenuItem">
         <Border x:Name="B" CornerRadius="6" Background="Transparent" Padding="10,7"><Grid MinWidth="190"><ContentPresenter ContentSource="Header" Margin="0,0,28,0"/><TextBlock x:Name="C" Text="&#xE73E;" FontFamily="{StaticResource Icons}" Foreground="{DynamicResource Accent}" HorizontalAlignment="Right" VerticalAlignment="Center" Visibility="Collapsed"/></Grid></Border>
         <ControlTemplate.Triggers><Trigger Property="IsHighlighted" Value="True"><Setter TargetName="B" Property="Background" Value="{DynamicResource Hover}"/></Trigger><Trigger Property="IsChecked" Value="True"><Setter TargetName="C" Property="Visibility" Value="Visible"/></Trigger></ControlTemplate.Triggers>
@@ -460,8 +461,8 @@ $script:WindowXaml = @'
 
     <Style x:Key="Row" TargetType="ListBoxItem">
       <Setter Property="FocusVisualStyle" Value="{StaticResource Focus}"/><Setter Property="HorizontalContentAlignment" Value="Stretch"/><Setter Property="Margin" Value="0,0,0,2"/><Setter Property="AutomationProperties.Name" Value="{Binding Name}"/>
-      <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="ListBoxItem"><Border x:Name="B" CornerRadius="9" Background="Transparent" Padding="12,9"><ContentPresenter/></Border>
-        <ControlTemplate.Triggers><Trigger Property="IsMouseOver" Value="True"><Setter TargetName="B" Property="Background" Value="{DynamicResource Hover}"/></Trigger><Trigger Property="IsSelected" Value="True"><Setter TargetName="B" Property="Background" Value="{DynamicResource Pick}"/></Trigger></ControlTemplate.Triggers></ControlTemplate></Setter.Value></Setter>
+      <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="ListBoxItem"><Grid Background="Transparent"><Border x:Name="P" CornerRadius="9" Background="{DynamicResource Pick}" Opacity="0"/><Border x:Name="H" CornerRadius="9" Background="{DynamicResource Ink}" Opacity="0"/><Border x:Name="L" Width="3" CornerRadius="1.5" HorizontalAlignment="Left" Margin="0,12" Background="{DynamicResource Accent}" RenderTransformOrigin="0.5,0.5"><Border.RenderTransform><ScaleTransform ScaleY="0"/></Border.RenderTransform></Border><ContentPresenter Margin="12,9"/></Grid>
+        <ControlTemplate.Triggers><Trigger Property="IsMouseOver" Value="True"><Trigger.EnterActions><BeginStoryboard><Storyboard><DoubleAnimation Storyboard.TargetName="H" Storyboard.TargetProperty="Opacity" To="0.06" Duration="0:0:0.12"/></Storyboard></BeginStoryboard></Trigger.EnterActions><Trigger.ExitActions><BeginStoryboard><Storyboard><DoubleAnimation Storyboard.TargetName="H" Storyboard.TargetProperty="Opacity" To="0" Duration="0:0:0.22"/></Storyboard></BeginStoryboard></Trigger.ExitActions></Trigger><Trigger Property="IsSelected" Value="True"><Trigger.EnterActions><BeginStoryboard><Storyboard><DoubleAnimation Storyboard.TargetName="P" Storyboard.TargetProperty="Opacity" To="1" Duration="0:0:0.16"/><DoubleAnimation Storyboard.TargetName="L" Storyboard.TargetProperty="(UIElement.RenderTransform).(ScaleTransform.ScaleY)" To="1" Duration="0:0:0.3"><DoubleAnimation.EasingFunction><QuinticEase EasingMode="EaseOut"/></DoubleAnimation.EasingFunction></DoubleAnimation></Storyboard></BeginStoryboard></Trigger.EnterActions><Trigger.ExitActions><BeginStoryboard><Storyboard><DoubleAnimation Storyboard.TargetName="P" Storyboard.TargetProperty="Opacity" To="0" Duration="0:0:0.2"/><DoubleAnimation Storyboard.TargetName="L" Storyboard.TargetProperty="(UIElement.RenderTransform).(ScaleTransform.ScaleY)" To="0" Duration="0:0:0.16"/></Storyboard></BeginStoryboard></Trigger.ExitActions></Trigger></ControlTemplate.Triggers></ControlTemplate></Setter.Value></Setter>
     </Style>
     <DataTemplate x:Key="App">
       <Grid><Grid.ColumnDefinitions><ColumnDefinition Width="18"/><ColumnDefinition/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions><Grid.RowDefinitions><RowDefinition/><RowDefinition/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
@@ -473,7 +474,7 @@ $script:WindowXaml = @'
       <DataTemplate.Triggers>
         <DataTrigger Binding="{Binding Tone}" Value="Good"><Setter TargetName="Dot" Property="Fill" Value="{DynamicResource Good}"/></DataTrigger><DataTrigger Binding="{Binding Tone}" Value="Bad"><Setter TargetName="Dot" Property="Fill" Value="{DynamicResource Bad}"/></DataTrigger>
         <DataTrigger Binding="{Binding Tone}" Value="Warn"><Setter TargetName="Dot" Property="Fill" Value="{DynamicResource Warn}"/></DataTrigger>
-        <DataTrigger Binding="{Binding Tone}" Value="Run"><Setter TargetName="Dot" Property="Fill" Value="{DynamicResource Run}"/><DataTrigger.EnterActions><BeginStoryboard x:Name="Pulse"><Storyboard><DoubleAnimation Storyboard.TargetName="Dot" Storyboard.TargetProperty="Opacity" From="1" To="0.25" Duration="0:0:0.9" AutoReverse="True" RepeatBehavior="Forever"/></Storyboard></BeginStoryboard></DataTrigger.EnterActions><DataTrigger.ExitActions><RemoveStoryboard BeginStoryboardName="Pulse"/></DataTrigger.ExitActions></DataTrigger>
+        <DataTrigger Binding="{Binding Tone}" Value="Run"><Setter TargetName="Dot" Property="Fill" Value="{DynamicResource Run}"/><DataTrigger.EnterActions><BeginStoryboard x:Name="Pulse"><Storyboard><DoubleAnimation Storyboard.TargetName="Dot" Storyboard.TargetProperty="Opacity" From="1" To="0.25" Duration="0:0:0.9" AutoReverse="True" RepeatBehavior="Forever" Timeline.DesiredFrameRate="30"/></Storyboard></BeginStoryboard></DataTrigger.EnterActions><DataTrigger.ExitActions><RemoveStoryboard BeginStoryboardName="Pulse"/></DataTrigger.ExitActions></DataTrigger>
         <DataTrigger Binding="{Binding Loading}" Value="True"><Setter TargetName="P" Property="Visibility" Value="Visible"/></DataTrigger>
       </DataTemplate.Triggers>
     </DataTemplate>
@@ -495,11 +496,11 @@ $script:WindowXaml = @'
       </DataTemplate.Triggers>
     </DataTemplate>
     <DataTemplate x:Key="BlockView">
-      <StackPanel Margin="0,0,0,22"><TextBlock x:Name="Ti" Text="{Binding Title}" FontSize="15.5" FontWeight="SemiBold" TextWrapping="Wrap" Margin="0,0,0,9"/>
+      <Border CornerRadius="12" Background="{DynamicResource Card}" BorderBrush="{DynamicResource Line}" BorderThickness="1" Padding="18,15,18,7" Margin="0,0,0,14"><StackPanel><TextBlock x:Name="Ti" Text="{Binding Title}" FontSize="15.5" FontWeight="SemiBold" TextWrapping="Wrap" Margin="0,0,0,9"/>
         <ToggleButton x:Name="Fo" Visibility="Collapsed" IsChecked="{Binding Open, Mode=OneTime}" Cursor="Hand" Margin="0,0,0,9" HorizontalAlignment="Left" AutomationProperties.Name="{Binding Title}" ToolTip="Show or hide">
-          <ToggleButton.Template><ControlTemplate TargetType="ToggleButton"><StackPanel Orientation="Horizontal" Background="Transparent"><TextBlock x:Name="A" Text="&#xE76C;" FontFamily="Segoe MDL2 Assets" FontSize="11" Foreground="{DynamicResource Dim}" VerticalAlignment="Center" Margin="0,2,9,0"/><TextBlock Text="{Binding Title}" FontSize="15.5" FontWeight="SemiBold" Foreground="{DynamicResource Ink}"/><TextBlock x:Name="N" Text="{Binding FoldNote}" FontSize="12.5" Foreground="{DynamicResource Dim}" VerticalAlignment="Center" Margin="10,2,0,0"/></StackPanel>
-            <ControlTemplate.Triggers><Trigger Property="IsChecked" Value="True"><Setter TargetName="A" Property="Text" Value="&#xE70D;"/><Setter TargetName="N" Property="Visibility" Value="Collapsed"/></Trigger><Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="A" Property="Foreground" Value="{DynamicResource Accent}"/></Trigger></ControlTemplate.Triggers></ControlTemplate></ToggleButton.Template></ToggleButton>
-        <ItemsControl x:Name="Li" ItemsSource="{Binding Lines}" ItemTemplate="{StaticResource LineView}" Grid.IsSharedSizeScope="True" Focusable="False"/></StackPanel>
+          <ToggleButton.Template><ControlTemplate TargetType="ToggleButton"><StackPanel Orientation="Horizontal" Background="Transparent"><TextBlock x:Name="A" Text="&#xE76C;" FontFamily="Segoe MDL2 Assets" FontSize="11" Foreground="{DynamicResource Dim}" VerticalAlignment="Center" Margin="0,2,9,0" RenderTransformOrigin="0.5,0.5"><TextBlock.RenderTransform><RotateTransform/></TextBlock.RenderTransform></TextBlock><TextBlock Text="{Binding Title}" FontSize="15.5" FontWeight="SemiBold" Foreground="{DynamicResource Ink}"/><TextBlock x:Name="N" Text="{Binding FoldNote}" FontSize="12.5" Foreground="{DynamicResource Dim}" VerticalAlignment="Center" Margin="10,2,0,0"/></StackPanel>
+            <ControlTemplate.Triggers><Trigger Property="IsChecked" Value="True"><Setter TargetName="N" Property="Visibility" Value="Collapsed"/><Trigger.EnterActions><BeginStoryboard><Storyboard><DoubleAnimation Storyboard.TargetName="A" Storyboard.TargetProperty="(UIElement.RenderTransform).(RotateTransform.Angle)" To="90" Duration="0:0:0.2"><DoubleAnimation.EasingFunction><QuinticEase EasingMode="EaseOut"/></DoubleAnimation.EasingFunction></DoubleAnimation></Storyboard></BeginStoryboard></Trigger.EnterActions><Trigger.ExitActions><BeginStoryboard><Storyboard><DoubleAnimation Storyboard.TargetName="A" Storyboard.TargetProperty="(UIElement.RenderTransform).(RotateTransform.Angle)" To="0" Duration="0:0:0.2"><DoubleAnimation.EasingFunction><QuinticEase EasingMode="EaseOut"/></DoubleAnimation.EasingFunction></DoubleAnimation></Storyboard></BeginStoryboard></Trigger.ExitActions></Trigger><Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="A" Property="Foreground" Value="{DynamicResource Accent}"/></Trigger></ControlTemplate.Triggers></ControlTemplate></ToggleButton.Template></ToggleButton>
+        <ItemsControl x:Name="Li" ItemsSource="{Binding Lines}" ItemTemplate="{StaticResource LineView}" Grid.IsSharedSizeScope="True" Focusable="False"/></StackPanel></Border>
       <DataTemplate.Triggers>
         <DataTrigger Binding="{Binding Fold}" Value="True"><Setter TargetName="Ti" Property="Visibility" Value="Collapsed"/><Setter TargetName="Fo" Property="Visibility" Value="Visible"/></DataTrigger>
         <MultiDataTrigger><MultiDataTrigger.Conditions><Condition Binding="{Binding Fold}" Value="True"/><Condition Binding="{Binding IsChecked, ElementName=Fo}" Value="False"/></MultiDataTrigger.Conditions><Setter TargetName="Li" Property="Visibility" Value="Collapsed"/></MultiDataTrigger>
@@ -507,30 +508,35 @@ $script:WindowXaml = @'
     </DataTemplate>
   </Window.Resources>
 
-  <Grid><Grid.ColumnDefinitions><ColumnDefinition Width="340"/><ColumnDefinition/></Grid.ColumnDefinitions>
-    <Border Background="{DynamicResource Side}">
+  <DockPanel>
+  <Border x:Name="SourceBar" DockPanel.Dock="Top" Visibility="Collapsed" Background="{DynamicResource Accent}" Padding="26,9"><TextBlock x:Name="SourceText" Foreground="{DynamicResource Bg}" FontSize="14" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/></Border>
+  <Border x:Name="PauseBar" DockPanel.Dock="Top" Visibility="Collapsed" Background="{DynamicResource Warn}" Padding="26,7"><DockPanel><Button x:Name="PauseEnd" DockPanel.Dock="Right" Style="{StaticResource Plain}" Foreground="{DynamicResource Bg}" Height="30" Margin="16,0,0,0" Content="Start recorder again"/><TextBlock x:Name="PauseText" Foreground="{DynamicResource Bg}" FontSize="14" FontWeight="SemiBold" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/></DockPanel></Border>
+  <Grid><Grid.ColumnDefinitions><ColumnDefinition Width="372"/><ColumnDefinition/></Grid.ColumnDefinitions>
+    <Border Background="{DynamicResource Side}"><Grid><Border x:Name="Glow" Height="150" VerticalAlignment="Top" Background="{DynamicResource Accent}" Opacity="0.13" IsHitTestVisible="False"><Border.OpacityMask><LinearGradientBrush StartPoint="0,0" EndPoint="0,1"><GradientStop Color="#FF000000" Offset="0"/><GradientStop Color="#00000000" Offset="1"/></LinearGradientBrush></Border.OpacityMask></Border>
       <Grid Margin="14,18,10,10"><Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
-        <Grid Margin="12,0,0,18"><Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions><StackPanel><TextBlock Text="Intune App Watch" FontFamily="{StaticResource Big}" FontSize="20" FontWeight="SemiBold"/><TextBlock Foreground="{DynamicResource Dim}" Margin="0,1,0,0"><Run Text="by "/><Run x:Name="Author" Foreground="{DynamicResource Accent}" FontWeight="SemiBold"/></TextBlock></StackPanel>
-          <Button x:Name="More" Grid.Column="1" Style="{StaticResource Plain}" VerticalAlignment="Top" Margin="8,2,0,0" AutomationProperties.Name="Settings" ToolTip="Settings and tools"><StackPanel Orientation="Horizontal"><TextBlock Text="&#xE713;" FontFamily="{StaticResource Icons}" VerticalAlignment="Center" Margin="0,1,7,0"/><TextBlock Text="Settings"/></StackPanel></Button></Grid>
+        <StackPanel Margin="2,0,4,14"><Grid Margin="10,0,0,14"><Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions><TextBlock x:Name="ToolName" FontFamily="{StaticResource Big}" FontSize="19" FontWeight="SemiBold" VerticalAlignment="Center"><Run Text="Intune App Log Analyzer"/><Run Text="+AI" Foreground="{DynamicResource Accent}"/></TextBlock><Button x:Name="About" Grid.Column="1" Style="{StaticResource Plain}" BorderBrush="Transparent" Foreground="{DynamicResource Dim}" Height="30" Padding="9,0" FontSize="13" Content="About" ToolTip="Version and developer"/></Grid>
+          <Grid><Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition/></Grid.ColumnDefinitions><Button x:Name="More" Style="{StaticResource Plain}" Padding="11,0" FontSize="13" AutomationProperties.Name="Settings" ToolTip="Settings and tools"><StackPanel Orientation="Horizontal"><TextBlock Text="&#xE713;" FontFamily="{StaticResource Icons}" VerticalAlignment="Center" Margin="0,1,7,0"/><TextBlock Text="Settings"/></StackPanel></Button>
+            <Button x:Name="OtherLogs" Grid.Column="1" Style="{StaticResource Plain}" Padding="9,0" FontSize="13" Margin="8,0,0,0" AutomationProperties.Name="Analyze logs of another machine" ToolTip="Opens a diagnostics ZIP of Intune or copied logs in a second window"><StackPanel Orientation="Horizontal"><TextBlock Text="&#xE8E5;" FontFamily="{StaticResource Icons}" VerticalAlignment="Center" Margin="0,1,7,0"/><TextBlock Text="Analyze logs of another machine"/></StackPanel></Button></Grid></StackPanel>
         <Grid Grid.Row="1" Margin="0,0,4,12"><TextBox x:Name="Find" Style="{StaticResource Input}" Tag="Find an app" Padding="36,0,34,0" AutomationProperties.Name="Find an app"/><TextBlock Text="&#xE721;" FontFamily="{StaticResource Icons}" Foreground="{DynamicResource Dim}" Margin="13,1,0,0" VerticalAlignment="Center" IsHitTestVisible="False"/>
           <Button x:Name="Clear" Style="{StaticResource Icon}" Content="&#xE711;" FontSize="11" Width="30" Height="30" Margin="0,0,4,0" HorizontalAlignment="Right" Visibility="Collapsed" AutomationProperties.Name="Clear the search"/></Grid>
-        <ListBox x:Name="Apps" Grid.Row="2" Background="Transparent" BorderThickness="0" Padding="0" Foreground="{DynamicResource Ink}" ItemContainerStyle="{StaticResource Row}" ItemTemplate="{StaticResource App}" SelectedValuePath="Key" ScrollViewer.HorizontalScrollBarVisibility="Disabled" AutomationProperties.Name="Apps"/>
+        <ListBox x:Name="Apps" Grid.Row="2" Background="Transparent" BorderThickness="0" Padding="0" Foreground="{DynamicResource Ink}" ItemContainerStyle="{StaticResource Row}" ItemTemplate="{StaticResource App}" SelectedValuePath="Key" ScrollViewer.HorizontalScrollBarVisibility="Disabled" VirtualizingPanel.ScrollUnit="Pixel" AutomationProperties.Name="Apps"/>
         <TextBlock x:Name="None" Grid.Row="2" Margin="12,8,16,0" TextWrapping="Wrap" Foreground="{DynamicResource Dim}" FontSize="13" LineHeight="20" VerticalAlignment="Top"/>
         <Grid Grid.Row="3" Margin="12,8,0,0"><Grid.ColumnDefinitions><ColumnDefinition Width="18"/><ColumnDefinition/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-          <Ellipse x:Name="Beat" Width="8" Height="8" HorizontalAlignment="Left" Fill="{DynamicResource Warn}"/><TextBlock x:Name="State" Grid.Column="1" FontSize="12.5" Foreground="{DynamicResource Dim}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/></Grid>
-      </Grid>
+          <Ellipse x:Name="Beat" Width="8" Height="8" HorizontalAlignment="Left" Fill="{DynamicResource Warn}"/><TextBlock x:Name="State" Grid.Column="1" FontSize="12.5" Foreground="{DynamicResource Dim}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
+          <Button x:Name="PauseNow" Grid.Column="2" Style="{StaticResource Plain}" Height="28" Padding="10,0" FontSize="12" Margin="8,0,4,0" Visibility="Collapsed" Content="Pause recorder" ToolTipService.ShowOnDisabled="True"/></Grid>
+      </Grid></Grid>
     </Border>
 
     <Grid Grid.Column="1">
-      <StackPanel x:Name="Empty" VerticalAlignment="Center" HorizontalAlignment="Center" MaxWidth="380" Margin="30,0,30,40"><Image x:Name="Logo" Width="56" Height="56" Margin="0,0,0,20"/><TextBlock x:Name="EmptyTitle" FontFamily="{StaticResource Big}" FontSize="22" FontWeight="SemiBold" TextAlignment="Center" TextWrapping="Wrap"/><TextBlock x:Name="EmptyText" Foreground="{DynamicResource Dim}" TextAlignment="Center" TextWrapping="Wrap" Margin="0,8,0,0" LineHeight="21"/></StackPanel>
+      <StackPanel x:Name="Empty" VerticalAlignment="Center" HorizontalAlignment="Center" MaxWidth="380" Margin="30,0,30,40"><Grid Height="104" Margin="0,0,0,8"><Ellipse x:Name="Ring" Width="60" Height="60" Stroke="{DynamicResource Accent}" StrokeThickness="2" Opacity="0"/><Image x:Name="Logo" Width="56" Height="56"/></Grid><TextBlock x:Name="EmptyTitle" FontFamily="{StaticResource Big}" FontSize="22" FontWeight="SemiBold" TextAlignment="Center" TextWrapping="Wrap"/><TextBlock x:Name="EmptyText" Foreground="{DynamicResource Dim}" TextAlignment="Center" TextWrapping="Wrap" Margin="0,8,0,0" LineHeight="21"/></StackPanel>
       <Grid x:Name="Page" Visibility="Collapsed"><Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
         <Grid Margin="36,26,28,0"><Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-          <StackPanel Margin="0,0,20,0"><TextBlock x:Name="Status" FontWeight="SemiBold" FontSize="13.5"/><TextBlock x:Name="AppName" FontFamily="{StaticResource Big}" FontSize="27" FontWeight="SemiBold" TextWrapping="Wrap" Margin="0,3,0,5"/><TextBox x:Name="Headline" Style="{StaticResource Copy}" FontSize="15"/><TextBox x:Name="Meta" Style="{StaticResource Copy}" Foreground="{DynamicResource Dim}" FontSize="12.5" Margin="0,5,0,0"/></StackPanel>
-          <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Top"><Button x:Name="Ask" Style="{StaticResource Plain}" Content="Ask AI" Margin="0,0,8,0" Visibility="Collapsed"/><Button x:Name="Logs" Style="{StaticResource Plain}" Content="Download logs" ToolTip="Saves all logs and the report in a folder on the desktop" Visibility="Collapsed"/></StackPanel></Grid>
+          <StackPanel Margin="0,0,20,0"><Grid HorizontalAlignment="Left" Margin="0,0,0,5" Visibility="{Binding Visibility, ElementName=Status}"><Border CornerRadius="12" Opacity="0.15" Background="{Binding Foreground, ElementName=Status}"/><TextBlock x:Name="Status" FontWeight="SemiBold" FontSize="13" Margin="11,3,11,4"/></Grid><TextBlock x:Name="AppName" FontFamily="{StaticResource Big}" FontSize="27" FontWeight="SemiBold" TextWrapping="Wrap" Margin="0,3,0,5"/><TextBox x:Name="Headline" Style="{StaticResource Copy}" FontSize="15"/><TextBox x:Name="Meta" Style="{StaticResource Copy}" Foreground="{DynamicResource Dim}" FontSize="12.5" Margin="0,5,0,0"/></StackPanel>
+          <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Top"><Button x:Name="Ask" Style="{StaticResource Plain}" Background="{DynamicResource Accent}" BorderBrush="{DynamicResource Accent}" Foreground="{DynamicResource OnAccent}" Content="Ask AI" Margin="0,0,8,0" Visibility="Collapsed"/><Button x:Name="Logs" Style="{StaticResource Plain}" Content="Download logs" ToolTip="Saves all logs and the report in a folder on the desktop" Visibility="Collapsed"/></StackPanel></Grid>
         <Grid Grid.Row="1" Margin="36,16,28,0"><StackPanel x:Name="Tabs" Orientation="Horizontal"><RadioButton x:Name="TabResult" Style="{StaticResource Tab}" Content="Result" IsChecked="True"/><RadioButton x:Name="TabStory" Style="{StaticResource Tab}" Content="Timeline"/><RadioButton x:Name="TabChanges" Style="{StaticResource Tab}" Content="Changes"/><RadioButton x:Name="TabCommands" Style="{StaticResource Tab}" Content="Commands"/><RadioButton x:Name="TabSolution" Style="{StaticResource Tab}" Content="Logs &amp; solution"/></StackPanel>
           <TextBlock x:Name="Working" HorizontalAlignment="Right" VerticalAlignment="Center" FontSize="12.5" Foreground="{DynamicResource Dim}" Margin="0,0,0,4"/>
           <Border Height="1" VerticalAlignment="Bottom" Background="{DynamicResource Line}" Margin="0,0,0,0" Panel.ZIndex="-1"/><Canvas x:Name="Slide" Height="2" VerticalAlignment="Bottom" ClipToBounds="True" Visibility="Collapsed"><Border x:Name="Slider" Width="140" Height="2" CornerRadius="1" Background="{DynamicResource Accent}"/></Canvas></Grid>
-        <ScrollViewer x:Name="Scroll" Grid.Row="2" VerticalScrollBarVisibility="Auto" Focusable="False"><StackPanel MaxWidth="780" HorizontalAlignment="Left" Margin="36,22,28,10"><ItemsControl x:Name="Body" ItemTemplate="{StaticResource BlockView}" Focusable="False"/>
+        <ScrollViewer x:Name="Scroll" Grid.Row="2" VerticalScrollBarVisibility="Auto" Focusable="False"><Grid Margin="36,22,28,10"><Grid.ColumnDefinitions><ColumnDefinition MaxWidth="800"/></Grid.ColumnDefinitions><StackPanel><ItemsControl x:Name="Body" ItemTemplate="{StaticResource BlockView}" Focusable="False"/>
             <StackPanel x:Name="ChangeBar" Orientation="Horizontal" Visibility="Collapsed" Margin="0,0,0,24"><Button x:Name="Search" Style="{StaticResource Plain}" Content="Search now, 1 to 2 minutes" Margin="0,0,8,0"/><Button x:Name="List" Style="{StaticResource Plain}" Content="Open the full list" Margin="0,0,8,0"/><Button x:Name="CompareRec" Style="{StaticResource Plain}" Content="Compare with the last version"/></StackPanel>
             <StackPanel x:Name="CommandBar" Orientation="Horizontal" Visibility="Collapsed" Margin="0,0,0,24"><Button x:Name="CmdSave" Style="{StaticResource Plain}" Content="Download" Margin="0,0,8,0" ToolTip="Saves commands, rules, detection and requirement scripts, the package scripts and the PSADT log in a folder on the desktop. Passwords and keys are masked."/><Button x:Name="CmdAi" Style="{StaticResource Plain}" Content="AI suggestion" Margin="0,0,8,0" ToolTip="Asks the AI to score the commands and suggest improvements. Names and keys are masked."/><Button x:Name="CmdSent" Style="{StaticResource Plain}" Content="What is sent to the AI"/></StackPanel>
             <StackPanel x:Name="FeedbackBar" Visibility="Collapsed" Margin="0,0,0,24"><StackPanel Orientation="Horizontal" Margin="0,0,0,12"><RadioButton x:Name="KindProblem" Style="{StaticResource Tab}" GroupName="Kind" Content="Problem" IsChecked="True"/><RadioButton x:Name="KindIdea" Style="{StaticResource Tab}" GroupName="Kind" Content="Idea"/><RadioButton x:Name="KindPraise" Style="{StaticResource Tab}" GroupName="Kind" Content="Praise"/></StackPanel>
@@ -541,11 +547,12 @@ $script:WindowXaml = @'
               <TextBlock Foreground="{DynamicResource Dim}" FontSize="12.5" TextWrapping="Wrap" Margin="0,8,0,0" Text="An AI answer is a suggestion. The tool never runs a command of the AI."/></StackPanel>
             <StackPanel x:Name="PageBar" Orientation="Horizontal" Visibility="Collapsed" Margin="0,0,0,24"><Button x:Name="PageAction" Style="{StaticResource Plain}" Content="Save"/></StackPanel>
             <StackPanel x:Name="NoteBar" Visibility="Collapsed" Margin="0,0,0,24"><TextBlock Text="How did you fix it?" FontSize="15.5" FontWeight="SemiBold" Margin="0,0,0,9"/><Grid><Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions><TextBox x:Name="NoteText" Style="{StaticResource Input}" Tag="The tool shows your note when this error comes back" Padding="12,0" MinWidth="380" AutomationProperties.Name="How did you fix it?"/><Button x:Name="NoteSave" Grid.Column="1" Style="{StaticResource Plain}" Height="38" Content="Save" Margin="8,0,0,0"/></Grid></StackPanel>
-            <StackPanel x:Name="TestNoteBar" Visibility="Collapsed" Margin="0,0,0,24"><TextBlock Text="Note on this test run" FontSize="15.5" FontWeight="SemiBold" Margin="0,0,0,9"/><WrapPanel Margin="0,0,0,8"><CheckBox x:Name="TnUser" Content="Standard user" Foreground="{DynamicResource Ink}" Margin="0,0,16,4"/><CheckBox x:Name="TnRestart" Content="Restart checked" Foreground="{DynamicResource Ink}" Margin="0,0,16,4"/><CheckBox x:Name="TnStarts" Content="App starts" Foreground="{DynamicResource Ink}" Margin="0,0,16,4"/><CheckBox x:Name="TnClean" Content="Uninstall clean" Foreground="{DynamicResource Ink}" Margin="0,0,16,4"/></WrapPanel><Grid><Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions><TextBox x:Name="TestNoteText" Style="{StaticResource Input}" Tag="Goes into the test record for the approval" Padding="12,0" MinWidth="380" AutomationProperties.Name="Note on this test run"/><Button x:Name="TestNoteSave" Grid.Column="1" Style="{StaticResource Plain}" Height="38" Content="Save" Margin="8,0,0,0"/></Grid></StackPanel></StackPanel></ScrollViewer>
+            <StackPanel x:Name="TestNoteBar" Visibility="Collapsed" Margin="0,0,0,24"><TextBlock Text="Note on this test run" FontSize="15.5" FontWeight="SemiBold" Margin="0,0,0,9"/><WrapPanel Margin="0,0,0,8"><CheckBox x:Name="TnUser" Content="Standard user" Foreground="{DynamicResource Ink}" Margin="0,0,16,4"/><CheckBox x:Name="TnRestart" Content="Restart checked" Foreground="{DynamicResource Ink}" Margin="0,0,16,4"/><CheckBox x:Name="TnStarts" Content="App starts" Foreground="{DynamicResource Ink}" Margin="0,0,16,4"/><CheckBox x:Name="TnClean" Content="Uninstall clean" Foreground="{DynamicResource Ink}" Margin="0,0,16,4"/></WrapPanel><Grid><Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions><TextBox x:Name="TestNoteText" Style="{StaticResource Input}" Tag="Goes into the test record for the approval" Padding="12,0" MinWidth="380" AutomationProperties.Name="Note on this test run"/><Button x:Name="TestNoteSave" Grid.Column="1" Style="{StaticResource Plain}" Height="38" Content="Save" Margin="8,0,0,0"/></Grid></StackPanel></StackPanel></Grid></ScrollViewer>
       </Grid>
       <Border x:Name="Toast" VerticalAlignment="Bottom" HorizontalAlignment="Center" Margin="30,0,30,22" Padding="16,10" CornerRadius="10" Background="{DynamicResource Ink}" Visibility="Collapsed" MaxWidth="560"><TextBlock x:Name="ToastText" Foreground="{DynamicResource Bg}" FontSize="13" TextWrapping="Wrap"/></Border>
     </Grid>
   </Grid>
+  </DockPanel>
 </Window>
 '@
 
@@ -557,9 +564,9 @@ function Set-WindowLook {
     # Colours like Windows: light, dark or high contrast. Does nothing when they are already right.
     param([string]$Look)
     $w = $script:Ui; if (-not $Look) { $Look = if ([Windows.SystemParameters]::HighContrast) { 'Contrast' } elseif (Test-DarkMode) { 'Dark' } else { 'Light' } }
-    if ($w.Look -eq $Look) { return }; $w.Look = $Look
+    if ($w.Look -eq $Look) { return }; $w.Look = $Look; Set-Visible $w.Glow ($Look -ne 'Contrast')
     if ($Look -eq 'Contrast') {
-        $c = [Windows.SystemColors]; $p = @{ Bg = $c::WindowColor; Side = $c::WindowColor; Hover = $c::WindowColor; Pick = $c::WindowColor; Field = $c::WindowColor; Line = $c::WindowTextColor; Thumb = $c::WindowTextColor; OnAccent = $c::HighlightTextColor; Accent = $c::HotTrackColor }
+        $c = [Windows.SystemColors]; $p = @{ Bg = $c::WindowColor; Card = $c::WindowColor; Side = $c::WindowColor; Hover = $c::WindowColor; Pick = $c::WindowColor; Field = $c::WindowColor; Line = $c::WindowTextColor; Thumb = $c::WindowTextColor; OnAccent = $c::HighlightTextColor; Accent = $c::HotTrackColor }
         foreach ($k in 'Ink', 'Dim', 'Good', 'Bad', 'Warn', 'Run') { $p[$k] = $c::WindowTextColor }
     } else { $p = $script:Palettes[$Look] }
     foreach ($k in $p.Keys) { $b = New-Object Windows.Media.SolidColorBrush ([Windows.Media.Color]$(if ($p[$k] -is [string]) { [Windows.Media.ColorConverter]::ConvertFromString($p[$k]) } else { $p[$k] })); $b.Freeze(); $w.Window.Resources[$k] = $b.PSObject.BaseObject }
@@ -595,10 +602,56 @@ $script:JobText = @{ Analyse = 'Checking logs, events and articles'; Changes = '
 
 function Set-Visible { param($Control, [bool]$On) $Control.Visibility = if ($On) { 'Visible' } else { 'Collapsed' } }
 
+function Start-Enter {
+    # Fades something in while it glides to its place. Windows can turn animations off, then it is there at once.
+    param($Element, [double]$From = 12, [int]$Milliseconds = 260)
+    if (-not $script:Motion) { return }
+    $time = New-Object Windows.Duration ([timespan]::FromMilliseconds($Milliseconds)); $ease = New-Object Windows.Media.Animation.QuinticEase -Property @{ EasingMode = 'EaseOut' }
+    $move = New-Object Windows.Media.TranslateTransform; $Element.RenderTransform = $move
+    $a = New-Object Windows.Media.Animation.DoubleAnimation $From, 0, $time, 'Stop'; $a.EasingFunction = $ease; $move.BeginAnimation([Windows.Media.TranslateTransform]::YProperty, $a)
+    $b = New-Object Windows.Media.Animation.DoubleAnimation 0, 1, $time, 'Stop'; $b.EasingFunction = $ease; $Element.BeginAnimation([Windows.UIElement]::OpacityProperty, $b)
+}
+
+function Show-Smooth { param($Control, [bool]$On) $new = $On -and "$($Control.Visibility)" -ne 'Visible'; Set-Visible $Control $On; if ($new) { Start-Enter $Control -10 } }
+
+function Set-Ring {
+    # The ring around the logo: the tool is watching. It stops when a page is open, so it costs nothing then.
+    param([bool]$On)
+    $r = $script:Ui.Ring; $on = $On -and $script:Motion; if ($on -eq $script:Ui.Ringing) { return }; $script:Ui.Ringing = $on
+    if (-not $on) { $r.BeginAnimation([Windows.UIElement]::OpacityProperty, $null); $r.RenderTransform = $null; return }
+    $time = New-Object Windows.Duration ([timespan]::FromSeconds(2.4)); $size = New-Object Windows.Media.ScaleTransform; $r.RenderTransformOrigin = '0.5,0.5'; $r.RenderTransform = $size
+    $run = { param($from, $to) $x = New-Object Windows.Media.Animation.DoubleAnimation $from, $to, $time; $x.RepeatBehavior = [Windows.Media.Animation.RepeatBehavior]::Forever; $x.EasingFunction = New-Object Windows.Media.Animation.CubicEase -Property @{ EasingMode = 'EaseOut' }; [Windows.Media.Animation.Timeline]::SetDesiredFrameRate($x, 30); $x }
+    $grow = & $run 0.9 1.7; $size.BeginAnimation([Windows.Media.ScaleTransform]::ScaleXProperty, $grow); $size.BeginAnimation([Windows.Media.ScaleTransform]::ScaleYProperty, $grow); $r.BeginAnimation([Windows.UIElement]::OpacityProperty, (& $run 0.55 0))
+}
+
+function Find-Scroller { param($Element) if ($Element -is [Windows.Controls.ScrollViewer]) { return $Element }; for ($i = 0; $i -lt [Windows.Media.VisualTreeHelper]::GetChildrenCount($Element); $i++) { $x = Find-Scroller ([Windows.Media.VisualTreeHelper]::GetChild($Element, $i)); if ($x) { return $x } } }
+
+function Step-Glide {
+    # One picture of a gliding scroll. Returns False when the place is reached.
+    $g = $script:Ui.Glide; if (-not $g) { return $false }
+    $now = $g.View.VerticalOffset; $left = $g.To - $now
+    # Somebody moved the scroll bar or another page is open: do not fight against it.
+    if ([math]::Abs($now - $g.At) -gt 2) { return $false }
+    if ([math]::Abs($left) -lt 1) { $g.View.ScrollToVerticalOffset($g.To); return $false }
+    $g.At = $now + $left * 0.24; $g.View.ScrollToVerticalOffset($g.At); return $true
+}
+
+function Stop-Glide { $w = $script:Ui; if ($w.Gliding) { [Windows.Media.CompositionTarget]::remove_Rendering($w.OnFrame); $w.Gliding = $false }; $w.Glide = $null }
+
+function Start-Glide {
+    # The mouse wheel moves the page softly. Returns False when Windows shall scroll as usual.
+    param($View, [int]$Delta)
+    $w = $script:Ui; if (-not $script:Motion -or -not $View -or $View.ScrollableHeight -le 0) { return $false }
+    $from = if ($w.Glide -and $w.Glide.View -eq $View) { $w.Glide.To } else { $View.VerticalOffset }
+    $to = [math]::Max(0, [math]::Min($View.ScrollableHeight, $from - $Delta * 0.8)); $w.Glide = @{ View = $View; To = $to; At = $View.VerticalOffset }
+    if (-not $w.Gliding) { $w.Gliding = $true; [Windows.Media.CompositionTarget]::add_Rendering($w.OnFrame) }
+    return $true
+}
+
 function Show-Hint {
     # A short message at the bottom that goes away by itself.
     param([string]$Text)
-    $w = $script:Ui; $w.ToastText.Text = $Text; Set-Visible $w.Toast $true; $w.HintEnd = (Get-Date).AddSeconds([math]::Max(5, $Text.Length / 14))
+    $w = $script:Ui; $w.ToastText.Text = $Text; Set-Visible $w.Toast $true; Start-Enter $w.Toast 22; $w.HintFade = $false; $w.HintEnd = (Get-Date).AddSeconds([math]::Max(5, $Text.Length / 14))
 }
 
 function Send-Job { param([string]$Kind, [string]$Key, [string]$Text) $script:Ui.Shared.Jobs.Enqueue([pscustomobject]@{ Kind = $Kind; Key = $Key; Text = $Text }) }
@@ -662,14 +715,14 @@ function Set-Body {
     $wait = New-Block 'Logs & solution' @(New-Line $(if (-not $d.Ran) { 'Intune has not started this app yet, so there is nothing to analyse.' } else { 'Reading the logs...' }) -Tone 'Dim')
     $blocks, $sig = switch ($tab) { 'Story' { $d.Story, $d.Sig } 'Changes' { $(if ($c) { , $c.Blocks } else { , @() }), $(if ($c) { $c.Stamp }) } 'Commands' { if ($r -and $r.PSObject.Properties['CmdBlocks']) { $r.CmdBlocks, "$($r.Stamp)" } else { @((New-Block 'Commands' @(New-Line $(if (-not $d.Ran) { 'Intune has not started this app yet.' } elseif ($d.Key -match '^\{') { 'MSI line-of-business apps have no install command in Intune.' } else { 'Reading the logs...' }) -Tone 'Dim'))), 'wait' } } 'Solution' { if ($o) { $o.Blocks, $o.Stamp } else { , @($wait), 'wait' } } default { if ($r) { $r.Blocks, $r.Stamp } else { $d.Blocks, $d.Sig } } }
     $sig = "$($d.Key)|$tab|$sig"; if ($sig -eq $w.Shown) { return }
-    $same = $w.Shown -like "$($d.Key)|$tab|*"; $w.Shown = $sig; $w.Body.ItemsSource = [object[]](Set-FoldState @($blocks)); if (-not $same) { $w.Scroll.ScrollToTop() }
+    $same = $w.Shown -like "$($d.Key)|$tab|*"; $w.Shown = $sig; $w.Body.ItemsSource = [object[]](Set-FoldState @($blocks)); if (-not $same) { $w.Scroll.ScrollToTop(); Start-Enter $w.Body }
 }
 
 function Show-Head {
     param([string]$Status, [string]$Tone, [string]$Name, [string]$Headline, [string]$Meta)
     $w = $script:Ui; $w.Status.Text = $Status; $w.Status.SetResourceReference([Windows.Controls.TextBlock]::ForegroundProperty, $(if ($Tone) { $Tone } else { 'Dim' }))
     $w.AppName.Text = $Name; $w.Headline.Text = $Headline; $w.Meta.Text = $Meta
-    Set-Visible $w.Status ($Status -ne ''); Set-Visible $w.Headline ($Headline -ne ''); Set-Visible $w.Meta ($Meta -ne ''); Set-Visible $w.Empty $false; Set-Visible $w.Page $true
+    Set-Visible $w.Status ($Status -ne ''); Set-Visible $w.Headline ($Headline -ne ''); Set-Visible $w.Meta ($Meta -ne ''); Set-Visible $w.Empty $false; Set-Ring $false; Set-Visible $w.Page $true
 }
 
 function Show-Detail {
@@ -704,7 +757,7 @@ function Show-App {
     $w = $script:Ui; if (-not $Key -or $Key -eq $w.Key) { return }
     $w.Key = $Key; $w.Detail = $null; $w.Shown = ''; $w.Shared.Watch = $Key; $w.Body.ItemsSource = $null; $w.NoteText.Text = ''
     Set-Visible $w.Tabs $true; foreach ($c in $w.Logs, $w.Ask, $w.NoteBar, $w.TestNoteBar, $w.ChangeBar, $w.FeedbackBar, $w.SolutionBar, $w.PageBar) { Set-Visible $c $false }; $w.TabResult.IsChecked = $true
-    $x = $w.Table.Rows.Find($Key); Show-Head '' '' $(if ($x) { $x['Name'] } else { '' }) '' ''
+    $x = $w.Table.Rows.Find($Key); Show-Head '' '' $(if ($x) { $x['Name'] } else { '' }) '' ''; Start-Enter $w.Page 14
     $w.Quiet = $true; try { $w.Apps.SelectedValue = $Key; if ($w.Apps.SelectedItem) { $w.Apps.ScrollIntoView($w.Apps.SelectedItem) } } finally { $w.Quiet = $false }
     Update-Working
 }
@@ -714,10 +767,20 @@ function Show-Page {
     param([string]$Title, [string]$Sub)
     $w = $script:Ui; $w.Key = ''; $w.Detail = $null; $w.Shared.Watch = ''; $w.Shown = ''; $w.Body.ItemsSource = $null
     $w.Quiet = $true; try { $w.Apps.SelectedItem = $null } finally { $w.Quiet = $false }
-    Show-Head '' '' $Title $Sub ''; foreach ($c in $w.Tabs, $w.Logs, $w.Ask, $w.NoteBar, $w.ChangeBar, $w.FeedbackBar, $w.SolutionBar, $w.PageBar) { Set-Visible $c $false }; Update-Working
+    Show-Head '' '' $Title $Sub ''; foreach ($c in $w.Tabs, $w.Logs, $w.Ask, $w.NoteBar, $w.ChangeBar, $w.FeedbackBar, $w.SolutionBar, $w.PageBar) { Set-Visible $c $false }; Update-Working; Start-Enter $w.Page 14
 }
 
-function Show-FeedbackPage { $w = $script:Ui; Show-Page 'Feedback' "Goes to $script:Author by e-mail, $script:FeedbackTo"; Set-Visible $w.FeedbackBar $true; $w.Scroll.ScrollToTop(); [void]$w.FeedbackText.Focus() }
+function Show-AboutPage {
+    # The only place that names the developer.
+    $w = $script:Ui; Show-Page 'About' $script:ToolName
+    $w.Body.ItemsSource = [object[]]@(
+        (New-Block 'Developer' @((New-Line $script:Developer -Sub 'Vibe coder'))),
+        (New-Block 'This tool' @((New-Line "Version $script:ToolVersion"), (New-Line 'Shows live what Intune installs, explains why an app failed, and asks an AI for a second opinion.'), (New-Line 'It only reads. It never changes Intune, the logs or your apps.'))),
+        (New-Block 'Questions or ideas' @((New-Line 'Settings > Feedback opens a mail to the developer.'))))
+    $w.Scroll.ScrollToTop()
+}
+
+function Show-FeedbackPage { $w = $script:Ui; Show-Page 'Feedback' 'Goes to the developer by e-mail'; Set-Visible $w.FeedbackBar $true; $w.Scroll.ScrollToTop(); [void]$w.FeedbackText.Focus() }
 
 function Submit-Feedback {
     $w = $script:Ui; $text = $w.FeedbackText.Text.Trim(); if (-not $text) { Show-Hint 'Please write something first.'; return }
@@ -735,7 +798,7 @@ function Update-Working {
     if (-not $on) { $w.Slider.BeginAnimation([Windows.Controls.Canvas]::LeftProperty, $null); return }
     $a = New-Object Windows.Media.Animation.DoubleAnimation -140, ([math]::Max(400, $w.Slide.ActualWidth + $w.Window.ActualWidth * 0.1)), (New-Object Windows.Duration ([timespan]::FromSeconds(1.7)))
     $a.RepeatBehavior = [Windows.Media.Animation.RepeatBehavior]::Forever; $a.EasingFunction = New-Object Windows.Media.Animation.SineEase -Property @{ EasingMode = 'EaseInOut' }
-    if ([Windows.SystemParameters]::ClientAreaAnimation) { $w.Slider.BeginAnimation([Windows.Controls.Canvas]::LeftProperty, $a) }
+    if ($script:Motion) { $w.Slider.BeginAnimation([Windows.Controls.Canvas]::LeftProperty, $a) }
 }
 
 function Open-Outside {
@@ -751,11 +814,20 @@ function Receive-Message {
     $w = $script:Ui; $d = $Message.Data
     switch ($Message.Kind) {
         'Step' { $w.State.Text = $d; $w.EmptyTitle.Text = 'One moment'; $w.EmptyText.Text = "$d..." }
+        'Source' {
+            # Logs of another device: its name stays on top of the window and in the taskbar, so nobody takes them for this computer.
+            $w.Source = if ($d.Computer) { $d.Computer } else { 'an unknown device' }
+            $day = if ($d.Collected) { ", collected $($d.Collected.ToString('d MMM yyyy', [Globalization.CultureInfo]::InvariantCulture))" }
+            $w.SourceText.Text = "Logs of another device: $($w.Source)$day  -  not this computer ($env:COMPUTERNAME)"
+            $w.Window.Title = "$($w.Source) (copied logs) - $script:ToolName"; Show-Smooth $w.SourceBar $true
+        }
         'Names' { $h = @{}; foreach ($p in $d) { $h[$p.Id] = $p }; $w.Names = $h; if ($w.Find.Text.Trim()) { $w.FindAt = Get-Date } }
         'Rows' {
             Update-AppTable $d; $start = -not $w.Loaded; $w.Loaded = $true; Update-Search
             if ($start) {
-                $w.EmptyTitle.Text = 'Watching for installations'; $w.EmptyText.Text = 'Start an app in the Company Portal, or pick one on the left.'
+                Start-Enter $w.Apps 16 420
+                if ($w.Source) { $w.EmptyTitle.Text = "Logs of $($w.Source)"; $w.EmptyText.Text = 'Pick an app on the left.' }
+                else { $w.EmptyTitle.Text = 'Watching for installations'; $w.EmptyText.Text = 'Start an app in the Company Portal, or pick one on the left.' }
                 # Started with an app name: open it. Otherwise open the app that is being installed right now.
                 if ($w.Find.Text.Trim()) { if ($w.Table.DefaultView.Count -eq 1) { $w.Follow = $w.Table.DefaultView[0]['Key'] } }
                 else { $x = $d | Where-Object { $_.Tone -eq 'Run' } | Sort-Object Time | Select-Object -Last 1; if ($x) { $w.Follow = $x.Key } }
@@ -775,8 +847,8 @@ function Receive-Message {
         'Open' { Open-Outside $d }
         'Note' { Show-Hint $d }
         'Notice' { $w.NoticeKey = $d.Key; if (Test-NoticeOn) { [void](Show-Notice $d.Title $d.Text { Show-Front; Show-App $script:Ui.NoticeKey }) } }
-        'Beat' { $w.State.Text = "Watching, last check $($d.ToString('HH:mm:ss'))"; $w.Beat.SetResourceReference([Windows.Shapes.Shape]::FillProperty, 'Good'); $w.LastBeat = $d }
-        'Broken' { $w.State.Text = 'Stopped'; $w.Beat.SetResourceReference([Windows.Shapes.Shape]::FillProperty, 'Bad'); $w.EmptyTitle.Text = 'The tool cannot watch'; $w.EmptyText.Text = $d; Show-Hint $d }
+        'Beat' { $w.State.Text = "$(if ($w.Source) { 'Copied logs' } else { 'Watching' }), last check $($d.ToString('HH:mm:ss'))"; $w.Beat.SetResourceReference([Windows.Shapes.Shape]::FillProperty, 'Good'); Start-Enter $w.Beat 0 700; $w.LastBeat = $d }
+        'Broken' { $w.State.Text = 'Stopped'; $w.Beat.SetResourceReference([Windows.Shapes.Shape]::FillProperty, 'Bad'); Set-Ring $false; $w.EmptyTitle.Text = 'The tool cannot watch'; $w.EmptyText.Text = $d; Show-Hint $d }
     }
 }
 
@@ -787,12 +859,57 @@ function Update-Window {
     $w = $script:Ui; $m = $null; $n = 0; $now = Get-Date
     while ($n -lt 40 -and $w.Shared.Out.TryDequeue([ref]$m)) { $n++; Receive-Message $m }
     if ($w.FindAt -and $now -ge $w.FindAt) { $w.FindAt = $null; Update-Search }
-    if ($w.HintEnd -and $now -ge $w.HintEnd) { $w.HintEnd = $null; Set-Visible $w.Toast $false }
+    if ($w.HintEnd -and $script:Motion -and -not $w.HintFade -and $now -ge $w.HintEnd.AddMilliseconds(-300)) { $w.HintFade = $true; $w.Toast.BeginAnimation([Windows.UIElement]::OpacityProperty, (New-Object Windows.Media.Animation.DoubleAnimation 0, (New-Object Windows.Duration ([timespan]::FromMilliseconds(280))))) }
+    if ($w.HintEnd -and $now -ge $w.HintEnd) { $w.HintEnd = $null; Set-Visible $w.Toast $false; $w.Toast.BeginAnimation([Windows.UIElement]::OpacityProperty, $null) }
     if ($now -lt $w.Slow) { return }; $w.Slow = $now.AddSeconds(3)
     if ($w.CopyRun) { $p = $w.CopyRun.Process; if ($p.HasExited) { if ($p.ExitCode -ne 0) { Show-Hint "The window for the other machine closed at once (code $($p.ExitCode)). Start-IntuneAppWatch-Console.cmd -LogPath <file> shows why." }; $w.CopyRun = $null } elseif ($now -gt $w.CopyRun.Until) { $w.CopyRun = $null } }
-    Hide-Notice; Set-WindowLook
+    Hide-Notice; Set-WindowLook; Update-PauseState
     if ($w.LastBeat -and ($now - $w.LastBeat).TotalSeconds -gt 60) { $w.Beat.SetResourceReference([Windows.Shapes.Shape]::FillProperty, 'Warn') }
     foreach ($x in $w.Workers) { $x.Shell.Streams.Information.Clear(); $x.Shell.Streams.Verbose.Clear(); $x.Shell.Streams.Error.Clear() }
+}
+
+function Update-PauseState {
+    # What the recorder says about itself: the yellow bar, the button and the answer to a request. Only the logs of this computer have a recorder.
+    $w = $script:Ui; if ($w.Source -or $LogPath.TrimEnd('\') -ne $script:DefaultLogPath) { $w.Pause = $null; return }
+    $b = Get-BackgroundStatus; $w.Pause = $b
+    if ($b -and $b.CanPause) { if ($w.PauseRight.Name -ne $b.PauseName) { $w.PauseRight = @{ Name = $b.PauseName; Value = (Test-PauseRight $b.PauseName) } } } else { $w.PauseRight = @{ Name = ''; Value = 'Gone' } }
+    $may = $w.PauseRight.Value -eq 'Yes'; $on = [bool]($b -and $b.Paused)
+    if ($on) { $w.PauseText.Text = Get-PauseText $b }; Show-Smooth $w.PauseBar $on; Set-Visible $w.PauseEnd ($on -and $may)
+    Set-Visible $w.PauseNow (-not $on -and $w.PauseRight.Value -ne 'Gone'); $w.PauseNow.IsEnabled = $may; $w.PauseNow.ToolTip = if ($may) { 'Stops the background recorder for some hours' } else { Get-NoPauseText }
+    if ($w.PauseAsk) {
+        if ($on -eq ($w.PauseAsk.What -ne 'Resume')) { Show-Hint $(if ($on) { Get-PauseText $b } else { 'The recorder records again.' }); $w.PauseAsk = $null }
+        elseif ((Get-Date) -gt $w.PauseAsk.Until) { Show-Hint $(if ($on) { 'The recorder did not answer. It is still paused and starts again by itself.' } else { 'The recorder did not pause. It still records.' }); $w.PauseAsk = $null }
+    }
+}
+
+function Get-NoPauseText { 'Only the group of the tool can pause the recorder. Ask your IT to add you, or start the tool as administrator.' }
+
+function Send-Pause {
+    param([string]$What)
+    $w = $script:Ui; if (-not $w.Pause) { return }
+    try { Send-PauseRequest $w.Pause.PauseName $What; $w.PauseAsk = @{ What = $What; Until = (Get-Date).AddSeconds(30) }; Show-Hint $(if ($What -eq 'Resume') { 'Starting the recorder again...' } else { 'Pausing the recorder...' }) }
+    catch { $w.PauseRight = @{ Name = ''; Value = 'Gone' }; Show-Hint "The recorder was not reached: $($_.Exception.GetBaseException().Message)" }
+}
+
+function New-PauseDialog {
+    # Asks how long. Returns the window, its choices and its buttons.
+    param($Status, [string]$Running)
+    $w = $script:Ui; $left = [int]$Status.PauseLeft; $none = $left -lt 1
+    $d = [Windows.Markup.XamlReader]::Parse('<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" Title="Pause the recorder" SizeToContent="Height" Width="480" ResizeMode="NoResize" ShowInTaskbar="False" WindowStartupLocation="CenterOwner" Background="{DynamicResource Bg}" Foreground="{DynamicResource Ink}" FontFamily="Segoe UI Variable Text, Segoe UI" FontSize="14"><StackPanel Margin="26,22"><TextBlock Text="Pause the background recorder" FontSize="19" FontWeight="SemiBold" Margin="0,0,0,14"/><StackPanel x:Name="Times"/><TextBlock x:Name="Text" TextWrapping="Wrap" Foreground="{DynamicResource Dim}" Margin="0,12,0,0" LineHeight="20"/><TextBlock x:Name="Warning" TextWrapping="Wrap" Foreground="{DynamicResource Warn}" FontWeight="SemiBold" Margin="0,12,0,0" Visibility="Collapsed"/><StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,20,0,0"><Button x:Name="Ok" Margin="0,0,10,0"/><Button x:Name="Cancel" Content="Cancel" IsCancel="True"/></StackPanel></StackPanel></Window>')
+    $d.Resources = $w.Window.Resources; $ok = $d.FindName('Ok'); $no = $d.FindName('Cancel'); foreach ($b in $ok, $no) { $b.Style = $w.Window.Resources['Plain'] }
+    $pick = @(foreach ($c in @('Pause1h', '1 hour'), @('Pause2h', '2 hours'), @('Pause8h', '8 hours'), @('PauseBoot', 'Until the next restart (at most 8 hours)')) {
+            $r = New-Object Windows.Controls.RadioButton; $r.Content = $c[1]; $r.Tag = $c[0]; $r.Margin = '0,4,0,4'; $r.IsChecked = $c[0] -eq 'Pause2h'; $r.IsEnabled = -not $none; $r.SetResourceReference([Windows.Controls.Control]::ForegroundProperty, 'Ink'); [void]$d.FindName('Times').Children.Add($r); $r })
+    $d.FindName('Text').Text = "While it is paused, installations are not recorded. It starts again by itself.$(if ($none) { ' It was already paused for 8 hours in the last 24 hours, so it cannot be paused now.' } elseif ($left -lt 480) { " In 24 hours it can be paused for at most 8 hours: $left minutes are left." }) Closing this window does not stop the recorder."
+    if ($Running) { $x = $d.FindName('Warning'); $x.Text = "$Running is being installed now. If you pause, its list of changes will not be complete."; $x.Visibility = 'Visible' }
+    $ok.Content = if ($Running) { 'Pause anyway' } else { 'Pause' }; $ok.IsEnabled = -not $none; $ok.Tag = $d; $ok.add_Click({ param($s, $e) $s.Tag.DialogResult = $true })
+    return [pscustomobject]@{ Window = $d; Choices = $pick; Ok = $ok; Text = $d.FindName('Text'); Warning = $d.FindName('Warning') }
+}
+
+function Show-PauseDialog {
+    $w = $script:Ui; if (-not $w.Pause -or -not $w.Pause.CanPause) { return }
+    $run = @($w.Table.Rows | Where-Object { $_['Tone'] -eq 'Run' } | Select-Object -First 1)
+    $x = New-PauseDialog $w.Pause $(if ($run.Count) { "$($run[0]['Name'])" }); $x.Window.Owner = $w.Window
+    if ($x.Window.ShowDialog()) { Send-Pause "$(($x.Choices | Where-Object { $_.IsChecked }).Tag)" }
 }
 
 function Open-ToolMenu {
@@ -800,13 +917,17 @@ function Open-ToolMenu {
     $add = { param($text, $action, $checked) $i = New-Object Windows.Controls.MenuItem; $i.Header = $text; $i.IsChecked = [bool]$checked; $i.add_Click($action); [void]$menu.Items.Add($i) }
     & $add 'Known errors on this machine' { Send-Job 'Known' '' }
     & $add 'Device overview' { Send-Job 'Overview' '' }
-    & $add 'Analyze logs of another machine' { Open-CopiedLog }
     & $add 'Self-check' { Send-Job 'SelfCheck' '' }
+    if ($w.PauseRight.Value -ne 'Gone') {
+        if ($w.Pause.Paused) { & $add 'Start recorder again' { Send-Pause 'Resume' } } else { & $add 'Pause recorder...' { Show-PauseDialog } }
+        if ($w.PauseRight.Value -eq 'No') { $i = $menu.Items[$menu.Items.Count - 1]; $i.IsEnabled = $false; $i.Opacity = 0.45; $i.ToolTip = Get-NoPauseText; [Windows.Controls.ToolTipService]::SetShowOnDisabled($i, $true) }
+    }
     & $add 'Certainty rules' { Send-Job 'Certainty' '' }
     & $add 'Analyze app before packaging' { Open-ConsolePart 't' }
     & $add 'AI settings' { Open-ConsolePart 'c' }
     & $add 'Reports folder' { if ($script:Ui.Shared.ReportPath) { Open-Outside $script:Ui.Shared.ReportPath } }
     & $add 'Feedback' { Show-FeedbackPage }
+    & $add 'About' { Show-AboutPage }
     if (-not $NoNotice) { & $add 'Notifications' { Set-NoticeOn (-not (Test-NoticeOn)); Show-Hint $(if (Test-NoticeOn) { 'Windows notifications are on.' } else { 'Windows notifications are off.' }) } (Test-NoticeOn) }
     $menu.PlacementTarget = $w.More; $menu.Placement = 'Bottom'; $w.Menu = $menu; $menu.IsOpen = $true
 }
@@ -832,14 +953,18 @@ function Open-ConsolePart {
     Show-Hint $(if ($Letter -eq 't') { 'A second window opens and guides you through tracking your setup.' } else { 'A second window opens. Choose the local AI or Copilot there.' })
 }
 
+function ConvertTo-StillXaml { param([string]$Xaml) $Xaml -replace 'Duration="0:0:0\.\d+"', 'Duration="0:0:0"' -replace ' AutoReverse="True" RepeatBehavior="Forever"', '' -replace 'From="1" To="0\.25"', 'From="1" To="1"' }
+
 function New-ToolWindow {
     # Builds the window and connects the controls.
     param([string]$Script, [Collections.IDictionary]$Bound, [string]$Name)
-    $win = [Windows.Markup.XamlReader]::Parse($script:WindowXaml)
-    $shared = [hashtable]::Synchronized(@{ Stop = $false; Ready = $false; Watch = ''; ChangePath = ''; Recorder = $null; ReportPath = ''; Out = (New-Object 'Collections.Concurrent.ConcurrentQueue[object]'); Jobs = (New-Object 'Collections.Concurrent.ConcurrentQueue[object]') })
-    $w = @{ Window = $win; Handle = [IntPtr]::Zero; Shared = $shared; Workers = @(); Script = $Script; Bound = $Bound; Names = @{}; Results = @{}; Changes = @{}; Solutions = @{}; PageJob = ''; Asked = @{}; ChangeAsked = @{}; Key = ''; Detail = $null; Shown = ''; Follow = ''; Quiet = $false; Loaded = $false; Job = $null; Sliding = $false; Look = ''; Slow = [datetime]::MinValue; FindAt = $null; HintEnd = $null; LastBeat = $null; NoticeKey = ''; Problems = (New-Object Collections.Generic.List[string]) }
+    # Windows can turn animations off, for example in a remote session. Then everything changes at once.
+    $script:Motion = [Windows.SystemParameters]::ClientAreaAnimation
+    $win = [Windows.Markup.XamlReader]::Parse($(if ($script:Motion) { $script:WindowXaml } else { ConvertTo-StillXaml $script:WindowXaml }))
+    $shared = [hashtable]::Synchronized(@{ Stop = $false; Ready = $false; Watch = ''; ChangePath = ''; SharedChangePath = ''; Background = $null; Recorder = $null; ReportPath = ''; Out = (New-Object 'Collections.Concurrent.ConcurrentQueue[object]'); Jobs = (New-Object 'Collections.Concurrent.ConcurrentQueue[object]') })
+    $w = @{ Window = $win; Handle = [IntPtr]::Zero; Shared = $shared; Workers = @(); Script = $Script; Bound = $Bound; Names = @{}; Results = @{}; Changes = @{}; Solutions = @{}; PageJob = ''; Source = ''; Asked = @{}; ChangeAsked = @{}; Key = ''; Detail = $null; Shown = ''; Follow = ''; Quiet = $false; Loaded = $false; Job = $null; Sliding = $false; Look = ''; Slow = [datetime]::MinValue; FindAt = $null; HintEnd = $null; HintFade = $false; Ringing = $false; Glide = $null; Gliding = $false; OnFrame = $null; LastBeat = $null; NoticeKey = ''; Pause = $null; PauseAsk = $null; PauseRight = @{ Name = ''; Value = 'Gone' }; Problems = (New-Object Collections.Generic.List[string]) }
     foreach ($n in [regex]::Matches($script:WindowXaml, '<(\w+) x:Name="(\w+)"')) { $c = $win.FindName($n.Groups[2].Value); if ($c) { $w[$n.Groups[2].Value] = $c } }
-    $script:Ui = $w; $win.Title = "$script:Author - Intune App Watch"; $w.Author.Text = $script:Author; Set-WindowLook
+    $script:Ui = $w; $win.Title = $script:ToolName; Set-WindowLook
 
     $t = New-Object Data.DataTable
     foreach ($c in @('Key', [string]), @('Name', [string]), @('Sub', [string]), @('Tone', [string]), @('When', [string]), @('Percent', [int]), @('Loading', [bool]), @('Order', [long]), @('Rank', [int]), @('Show', [bool]), @('Extra', [bool])) { [void]$t.Columns.Add($c[0], $c[1]) }
@@ -871,7 +996,7 @@ function New-ToolWindow {
     $w.Search.add_Click({ Set-Visible $script:Ui.Search $false; Send-Job 'Search' $script:Ui.Key }); $w.CompareRec.add_Click({ Send-Job 'Compare' $script:Ui.Key })
     $w.NoteSave.add_Click({ $x = $script:Ui.NoteText.Text.Trim(); if ($x) { Send-Job 'Note' $script:Ui.Key $x; $script:Ui.NoteText.Text = '' } })
     $w.NoteText.add_KeyDown({ param($s, $e) $x = $s.Text.Trim(); if ($e.Key -eq 'Return' -and $x) { Send-Job 'Note' $script:Ui.Key $x; $s.Text = '' } })
-    $w.FeedbackSend.add_Click({ Submit-Feedback }); $w.More.add_Click({ Open-ToolMenu })
+    $w.FeedbackSend.add_Click({ Submit-Feedback }); $w.More.add_Click({ Open-ToolMenu }); $w.OtherLogs.add_Click({ Open-CopiedLog }); $w.About.add_Click({ Show-AboutPage }); $w.PauseNow.add_Click({ Show-PauseDialog }); $w.PauseEnd.add_Click({ Send-Pause 'Resume' })
     foreach ($ev in [Windows.Controls.Primitives.ToggleButton]::CheckedEvent, [Windows.Controls.Primitives.ToggleButton]::UncheckedEvent) {
         $win.AddHandler($ev, [Windows.RoutedEventHandler] { param($s, $e) $b = $e.OriginalSource.DataContext; if ($e.OriginalSource -is [Windows.Controls.Primitives.ToggleButton] -and $b -and $b.PSObject.Properties['Fold'] -and $b.Fold) { if (-not $script:OpenFold) { $script:OpenFold = @{} }; $script:OpenFold[[string]$b.Title] = [bool]$e.OriginalSource.IsChecked; $b.Open = [bool]$e.OriginalSource.IsChecked } })
     }
@@ -881,9 +1006,12 @@ function New-ToolWindow {
             elseif ($e.Key -eq 'F5' -and $script:Ui.Detail) { $d = $script:Ui.Detail; Send-Job 'Analyse' $d.Key $d.Core; $e.Handled = $true } })
     $win.add_SourceInitialized({ $u = $script:Ui; $u.Handle = (New-Object Windows.Interop.WindowInteropHelper $u.Window).Handle; $u.Look = ''; Set-WindowLook })
     $win.add_ContentRendered({ if ('IntuneAppWatch.Shell' -as [type]) { [IntuneAppWatch.Shell]::Show($script:Ui.Handle) }; if ($script:Ui.Window.ShowActivated) { Show-Front; [void]$script:Ui.Find.Focus() } })
+    $w.OnFrame = [EventHandler] { if (-not (Step-Glide)) { Stop-Glide } }
+    $w.Scroll.add_PreviewMouseWheel({ param($s, $e) if (-not $script:Ui.FeedbackText.IsMouseOver) { $e.Handled = Start-Glide $s $e.Delta } })
+    $w.Apps.add_PreviewMouseWheel({ param($s, $e) $e.Handled = Start-Glide (Find-Scroller $s) $e.Delta })
     if ($Name) { $w.Find.Text = $Name }
     $timer = New-Object Windows.Threading.DispatcherTimer; $timer.Interval = [timespan]::FromMilliseconds(100); $timer.add_Tick({ Update-Window }); $w.Timer = $timer
-    $w.EmptyTitle.Text = 'One moment'; $w.EmptyText.Text = 'Getting ready...'; $w.State.Text = 'Getting ready'
+    $w.EmptyTitle.Text = 'One moment'; $w.EmptyText.Text = 'Getting ready...'; $w.State.Text = 'Getting ready'; Set-Ring $true
 }
 
 function Start-ToolWindow {
@@ -894,7 +1022,7 @@ function Start-ToolWindow {
 }
 
 function Stop-ToolWindow {
-    $w = $script:Ui; $w.Timer.Stop(); $w.Shared.Stop = $true; $end = (Get-Date).AddSeconds(4)
+    $w = $script:Ui; $w.Timer.Stop(); Stop-Glide; Set-Ring $false; $w.Shared.Stop = $true; $end = (Get-Date).AddSeconds(4)
     foreach ($x in $w.Workers) { while (-not $x.Handle.IsCompleted -and (Get-Date) -lt $end) { Start-Sleep -Milliseconds 50 }; if ($x.Handle.IsCompleted) { $x.Shell.Dispose(); $x.Space.Dispose() } else { [void]$x.Shell.BeginStop($null, $null) } }
     Hide-Notice -Now
 }
@@ -903,14 +1031,14 @@ function Show-ToolWindow {
     param([string]$Script, [Collections.IDictionary]$Bound, [string]$Name)
     try {
         Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, System.Xaml, System.Windows.Forms, System.Drawing
-        Import-ShellSource; if ('IntuneAppWatch.Shell' -as [type]) { [IntuneAppWatch.Shell]::Name("$script:Author.IntuneAppWatch") }
+        Import-ShellSource; if ('IntuneAppWatch.Shell' -as [type]) { [IntuneAppWatch.Shell]::Name('IntuneAppLogAnalyzer') }
         New-ToolWindow $Script $Bound $Name
         if (Test-Path -LiteralPath $LogPath) { Start-ToolWindow } else { Receive-Message ([pscustomobject]@{ Kind = 'Broken'; Data = "Log folder not found: $LogPath. Is the Intune Management Extension installed on this device?" }) }
         try { [void]$script:Ui.Window.ShowDialog() } finally { Stop-ToolWindow }
     } catch {
         # The console is hidden, so the reason must be visible.
         $t = "The window cannot be opened: $($_.Exception.GetBaseException().Message)`n`nStart-IntuneAppWatch-Console.cmd opens the version without a window."
-        try { Add-Type -AssemblyName System.Windows.Forms; [void][Windows.Forms.MessageBox]::Show($t, 'Intune App Watch') } catch { Write-Host "  $t" -ForegroundColor Red }
+        try { Add-Type -AssemblyName System.Windows.Forms; [void][Windows.Forms.MessageBox]::Show($t, $script:ToolName) } catch { Write-Host "  $t" -ForegroundColor Red }
         exit 3
     }
 }

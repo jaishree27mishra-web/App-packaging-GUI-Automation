@@ -21,7 +21,7 @@ $script:FileSkip = '^[A-Za-z]:\\(?:' + (@(
         'Users\\[^\\]+\\OneDrive[^\\]*\\(?!.*\.lnk$)'
         'Users\\[^\\]+\\AppData\\Local\\(?:Packages|IntuneAppWatch|CrashDumps|D3DSCache|ConnectedDevicesPlatform|Comms|IconCache\.db|Google\\Chrome\\User Data|Mozilla|Microsoft\\(?:Edge|EdgeWebView|Office|Outlook|OneNote|TokenBroker|CLR_v[^\\]*|Event Viewer|Credentials|Vault|IdentityCache|OneAuth|Olk|PowerShell|TeamsMeetingAddin\\Logs|OneDrive\\(?:logs|settings|setup\\logs)|Windows(?!Apps)(?! Sidebar)|Windows Sidebar|FontCache))(?:\\|$)'
         'Users\\[^\\]+\\AppData\\Roaming\\(?:Mozilla|Microsoft\\(?!Windows\\Start Menu|Internet Explorer\\Quick Launch))'
-    ) -join '|') + ')|^' + [regex]::Escape((Split-Path (Split-Path $PSScriptRoot -Parent) -Parent)) + '\\(?:Database|Reports|Changes)(?:\\|$)'
+    ) -join '|') + ')|^' + [regex]::Escape((Split-Path (Split-Path $PSScriptRoot -Parent) -Parent)) + '\\(?:Database|Reports|Changes|Recorder|Logs)(?:\\|$)'
 
 $script:FileSource = @'
 using System; using System.Collections.Generic; using System.Diagnostics; using System.IO; using System.IO.Compression; using System.Runtime.InteropServices; using System.Security.Cryptography.X509Certificates; using System.Text; using System.Text.RegularExpressions; using System.Threading; using System.Threading.Tasks; using Microsoft.Win32;
@@ -47,7 +47,8 @@ namespace IntuneAppWatch {
           w.Created += delegate(object s, FileSystemEventArgs e) { Add(e.FullPath, 'C'); };
           w.Changed += delegate(object s, FileSystemEventArgs e) { Add(e.FullPath, 'M'); };
           w.Deleted += delegate(object s, FileSystemEventArgs e) { Add(e.FullPath, 'D'); };
-          w.Renamed += delegate(object s, RenamedEventArgs e) { Add(e.OldFullPath, 'D'); Add(e.FullPath, 'C'); };
+          // Not e.OldFullPath: Windows PowerShell throws there for a path of more than 260 characters, and an error on this thread ends the whole process.
+          string top = r.TrimEnd('\\') + "\\"; w.Renamed += delegate(object s, RenamedEventArgs e) { if (!string.IsNullOrEmpty(e.OldName)) Add(top + e.OldName, 'D'); Add(e.FullPath, 'C'); };
           w.Error += delegate(object s, ErrorEventArgs e) { lock (gate) { lost.Add(DateTime.Now); } };
           w.EnableRaisingEvents = true; watchers.Add(w);
         } catch (Exception) { }

@@ -119,7 +119,9 @@ function Get-ChangeNote {
     # Where the list comes from and what can be missing, in plain words.
     param($Record)
     $word = Get-ActionWord $Record
-    $n = @(if ($Record.Live) { "Noted live while the $word was running, until one minute after its end." }
+    $cut = if ($Record.PSObject.Properties['Paused'] -and $Record.Paused) { "$($Record.Paused)" } else { '' }
+    $n = @(if ($cut) { "Not complete: the recorder was paused at $cut while this $word was running. Changes after that time are missing." }
+        elseif ($Record.Live) { "Noted live while the $word was running, until one minute after its end." }
         else { "The tool was not recording when this $word started. The list contains what was created or written on drive $env:SystemDrive in that time. Deleted files and keys and the values from before are missing.$(if (-not $Record.Complete) { ' The search was stopped because it took too long, so files can be missing.' })" })
     if ($Record.Live -and -not $Record.Before) { $n += 'It started before the copy of the registry was ready. So new and changed keys are shown together as Written, and removed keys are missing.' }
     if (-not $Record.Admin) { $n += 'The tool ran without administrator rights. Some protected registry keys and the registry of other users are missing.' }
@@ -271,7 +273,12 @@ function Find-AppChange {
     if (-not $last) { $out.Record = Find-ChangeRecord $Folder $Id }
     else {
         $out.Record = Find-ChangeRecord $Folder $Id $last.Start; $now = Get-Date
-        if (-not $out.Record -and (-not $last.End -or ($script:Recorder -and $last.Start -ge $script:Recorder.Started -and $now -lt $last.To.AddSeconds(30)))) { $out.Note = "$($last.Name) is still being installed, or has just finished. The list is ready about one minute after the end."; return $out }
+        # Since when the changes are noted, and how long after the end the list can take.
+        $since = if ($script:Recorder) { $script:Recorder.Started } elseif ($script:Background) { $script:Background.Started } else { $null }; $wait = if ($script:Recorder) { 30 } else { 120 }
+        # Installed while the recorder was paused: there will be no list, also not later.
+        $off = if (-not $out.Record -and $script:Background) { $b = Get-BackgroundStatus; if ($b) { $b.Pauses | Where-Object { $last.Start -ge $_.From -and $last.Start -le $_.To } | Select-Object -First 1 } }
+        if ($off -and ($NoSearch -or -not $last.End)) { $out.CanSearch = [bool]$last.End; $out.Note = "Not recorded: the recorder was paused from $(Get-PauseClock $off.From) to $(Get-PauseClock $off.To).$(if ($last.End) { ' The tool can search the drive and the registry for what was written in that time.' })"; return $out }
+        if (-not $out.Record -and (-not $last.End -or ($since -and $last.Start -ge $since -and $now -lt $last.To.AddSeconds($wait)))) { $out.Note = "$($last.Name) is still being installed, or has just finished. The list is ready about one minute after the end."; return $out }
         if (-not $out.Record -and $NoSearch) { $out.CanSearch = $true; $out.Note = "The tool was not recording when this $(if ($last.Action -eq 'Uninstall') { 'uninstallation' } elseif ($last.Repair) { 'repair' } else { 'installation' }) ran. It can search the drive and the registry for what was written in that time."; return $out }
         if (-not $out.Record) {
             Write-Wrapped 'The tool was not recording when this installation ran. Searching the drive and the registry for what was written in that time (one to two minutes)...' '  ' '' 'DarkGray'

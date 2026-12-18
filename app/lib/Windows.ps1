@@ -3,7 +3,7 @@
 
 function Select-View {
     # Returns View (Live, App, Both, Quit) and Name.
-    Set-WindowTitle 'Intune App Watch'; Write-Host ''; Write-ToolName; Write-Host ''; Write-Host '  What do you want to do?' -ForegroundColor Cyan
+    Set-WindowTitle; Write-Host ''; Write-ToolName; Write-Host ''; Write-Host '  What do you want to do?' -ForegroundColor Cyan
     Write-Host '  1 = Live: see every app that Intune installs on this device'
     Write-Host '  2 = One app: type its name and watch it'
     Write-Host '  3 = Both, in two windows'
@@ -12,18 +12,19 @@ function Select-View {
     return [pscustomobject]@{ View = $view; Name = $(if ($a -notin '', '1', '2', '3', 'q') { $a }) }
 }
 
-# The name that every screen, window title and report shows.
-$script:Author = 'Jaishree'
+# The name that every screen, window title and report shows. The developer is named only on the About page.
+$script:ToolName = 'Intune App Log Analyzer+AI'
+$script:Developer = 'Jaishree Singh'
 
 function Set-WindowTitle {
     # The title stays visible while the text scrolls, so the name is at its beginning. Without a text the last title is set again,
     # because programs like winget or Copilot change it.
     param([string]$Text)
-    if ($Text) { $script:TitleText = "$script:Author - $Text" }
+    if ($Text) { $script:TitleText = "$script:ToolName - $Text" } elseif (-not $script:TitleText) { $script:TitleText = $script:ToolName }
     if ($script:TitleText) { try { $Host.UI.RawUI.WindowTitle = $script:TitleText } catch { Write-Verbose 'No window title.' } }
 }
 
-function Write-ToolName { Write-Host '  Intune App Watch' -ForegroundColor White -NoNewline; Write-Host " by $script:Author" -ForegroundColor Magenta }
+function Write-ToolName { Write-Host "  $script:ToolName" -ForegroundColor White }
 
 function ConvertTo-ScriptCall {
     # Builds the PowerShell command that starts the tool again with the same options.

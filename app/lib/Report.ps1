@@ -118,7 +118,7 @@ td.n{white-space:nowrap;font-variant-numeric:tabular-nums}pre{background:var(--c
 summary{cursor:pointer;font-weight:600}button{font:inherit;padding:6px 12px;border:1px solid var(--line);border-radius:6px;background:var(--code);color:var(--ink);cursor:pointer}
 .tall{max-height:70vh;overflow:auto}.tall thead th{position:sticky;top:0;background:var(--card)}.list td{overflow-wrap:anywhere;min-width:60px}input.find{font:inherit;width:min(420px,100%);padding:6px 10px;border:1px solid var(--line);border-radius:6px;background:var(--code);color:var(--ink)}
 </style>
-'@ + "`n<title>$(Protect-Html $Title)</title></head><body><div class=`"by`">Intune App Watch by <b>$(Protect-Html $script:Author)</b></div><main>"
+'@ + "`n<title>$(Protect-Html $Title)</title></head><body><div class=`"by`">$(Protect-Html $script:ToolName)</div><main>"
 }
 
 function New-HtmlReport {
@@ -131,7 +131,7 @@ function New-HtmlReport {
     & $ap (Get-ReportHead "$($v.Status) - $($s.Name)")
     & $ap "<header class=`"$cls`"><div class=`"status`">$(Protect-Html $v.Status)</div><h1>$(Protect-Html $s.Name)</h1><p>$(Protect-Html $v.Headline)</p>"
     if ($v.Code) { & $ap "<p><b>Code:</b> $(Protect-Html $v.Code.Display) &nbsp; <a href=`"$(Protect-Html $v.Code.Url)`" rel=`"noreferrer noopener`" target=`"_blank`">Reference</a></p>" }
-    & $ap "<p class=`"dim`">$(Protect-Html $env:COMPUTERNAME) &middot; report created $((Get-Date).ToString('yyyy-MM-dd HH:mm:ss'))</p></header>"
+    & $ap "<p class=`"dim`">$(if (-not $Analysis.Live) { 'Copied logs of ' })$(Protect-Html (Get-DeviceLabel $Analysis.Live)) &middot; report created $((Get-Date).ToString('yyyy-MM-dd HH:mm:ss'))</p></header>"
 
     Add-SuspectSection $h $Analysis.Suspect
     if ($v.Why.Count) { & $ap '<section><h2>Why</h2>'; & $list $v.Why 'ul'; & $ap '</section>' }
@@ -194,7 +194,7 @@ function New-HtmlReport {
         if ($Analysis.EventsNotReadable.Count) { & $ap "<p class=`"t-Warn`">Not readable (start the tool as administrator): $(Protect-Html ($Analysis.EventsNotReadable -join ', '))</p>" }
         & $ap '</section><section><h2>Registry</h2>'
         if ($Analysis.Registry.Count) { & $ap '<div class="scroll"><table><tr><th>Scope</th><th>State</th><th>Enforcement</th><th>Error</th><th>Last start</th></tr>'; foreach ($r in $Analysis.Registry) { & $ap "<tr><td>$(Protect-Html $r.Scope)</td><td>$(Protect-Html $r.Compliance)</td><td>$(Protect-Html $r.Enforcement)</td><td>$(if ($r.ErrorCode) { Protect-Html (Get-ErrorInfo $r.ErrorCode).Display })</td><td class=`"n`">$(if ($r.LastStart) { $r.LastStart.ToString('yyyy-MM-dd HH:mm') })</td></tr>" }; & $ap '</table></div>' }
-        else { & $ap "<p>$(if ($who -ne 'Intune') { "$who installs this app, so Intune stores nothing about it in the registry." } elseif ($Analysis.IsAdmin) { 'No stored result for this app under HKLM\SOFTWARE\Microsoft\IntuneManagementExtension\Win32Apps.' } else { 'The Intune registry keys can only be read as administrator.' })</p>" }
+        else { & $ap "<p>$(if ($who -ne 'Intune') { "$who installs this app, so Intune stores nothing about it in the registry." } elseif ($Analysis.IsAdmin -or (Test-IntuneStatus)) { 'No stored result for this app under HKLM\SOFTWARE\Microsoft\IntuneManagementExtension\Win32Apps.' } else { 'The Intune registry keys can only be read as administrator.' })</p>" }
         if ($Analysis.Installed.Count) { & $ap '<h3>Installed programs with a similar name</h3><div class="scroll"><table><tr><th>Name</th><th>Version</th><th>Scope</th><th>Uninstall key</th></tr>'; foreach ($r in $Analysis.Installed) { & $ap "<tr><td>$(Protect-Html $r.Name)</td><td>$(Protect-Html $r.Version)</td><td>$(Protect-Html $r.Scope)</td><td>$(Protect-Html $r.Key)</td></tr>" }; & $ap '</table></div>' }
         & $ap '</section>'
     }

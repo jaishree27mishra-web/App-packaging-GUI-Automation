@@ -1,7 +1,7 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-    Prepares a computer for Intune App Watch. Run it once per user, with Setup-IntuneAppWatch.cmd.
+    Prepares a computer for Intune App Log Analyzer+AI. Run it once per user, with Setup-IntuneAppWatch.cmd.
 .DESCRIPTION
     1. Unblocks the files of the tool. Windows blocks files that were downloaded from the internet.
     2. Sets the PowerShell execution policy to RemoteSigned, only for the current user.
@@ -45,7 +45,7 @@ function Set-ToolPolicy {
 # Dot-sourcing loads the functions only (used by the tests).
 if ($MyInvocation.InvocationName -eq '.') { return }
 
-Write-Host ''; Write-Host '  Intune App Watch by Jaishree - setup' -ForegroundColor White; Write-Host ''
+Write-Host ''; Write-Host '  Intune App Log Analyzer+AI - setup' -ForegroundColor White; Write-Host ''
 if ($Remove) {
     $n = Remove-OldCertificate; Write-Step $(if ($n) { "The certificate of an older version is removed ($n)." } else { 'No certificate of an older version found.' }) 'Green'
     if ((Read-Host '  Also remove the execution policy of this user? (Y = yes, Enter = no)') -eq 'y') {

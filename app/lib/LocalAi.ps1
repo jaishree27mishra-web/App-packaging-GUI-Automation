@@ -75,11 +75,14 @@ function Get-FoundryName {
 
 function Get-FoundryList {
     # Models as Foundry Local 0.14 and newer list them on the command line. Nothing for an older version, which cannot write JSON.
+    # After a fresh start Foundry Local reads its catalog from the internet first, which can take more than a minute. No answer at all is not an old version: Slow is true then.
     param([string]$Exe, [string]$What)
-    $t = Invoke-Tool $Exe "$What --variants -o json" 60; $a = $t.IndexOf('{'); $b = $t.LastIndexOf('}'); if ($a -lt 0 -or $b -le $a) { return }
+    $t = "$(Invoke-Tool $Exe "$What --variants -o json" 180)"; $a = $t.IndexOf('{'); $b = $t.LastIndexOf('}')
+    if (-not $t.Trim()) { return [pscustomobject]@{ List = @(); Slow = $true } }
+    if ($a -lt 0 -or $b -le $a) { return }
     try { $j = ConvertFrom-Json -InputObject $t.Substring($a, $b - $a + 1) } catch { return }
     if (-not $j.PSObject.Properties['variants']) { return }
-    return [pscustomobject]@{ List = @($j.variants | Where-Object { $_ -and $_.variantId }) }
+    return [pscustomobject]@{ List = @($j.variants | Where-Object { $_ -and $_.variantId }); Slow = $false }
 }
 
 function Test-LocalModel {
@@ -100,8 +103,11 @@ function Find-FoundryVariant {
     param([string]$Exe, [string]$Base, [object[]]$List, [string]$Wanted)
     $saved = Get-LocalAiModel; $avoid = @(Get-LocalAiAvoid); $bad = ''
     $chat = @($List | Where-Object { ($_.type -eq 'Chat' -or -not $_.type) -and $_.variantId -notmatch '(?i)embed|whisper|cloud' -and (-not $Wanted -or $_.alias -eq $Wanted -or $_.variantId -like "*$Wanted*") })
-    # The chosen model first, then the ones the tool knows, best answers first. The version for the processor goes before the one for the graphics chip.
-    $chat = @($chat | Sort-Object { -not ($saved -and $_.alias -eq $saved) }, { $i = [array]::IndexOf($script:LocalModels, "$($_.alias)"); if ($i -lt 0) { 99 } else { $i } }, { $_.device -ne 'Cpu' }, { -not $_.loaded })
+    # Only the version for the processor: on some graphics chips a model writes unreadable text, or Foundry Local crashes during the answer.
+    $gpu = @($chat | Where-Object { $_.device -and $_.device -ne 'Cpu' }); $chat = @($chat | Where-Object { -not $_.device -or $_.device -eq 'Cpu' })
+    if ($gpu.Count -and -not $chat.Count) { $script:LocalAiProblem = "Only the version of $($gpu[0].alias) for the graphics chip is on this computer. It is not used, because it can crash. Open Settings > AI settings and choose the local AI again: the tool then downloads the version for the processor."; return }
+    # The chosen model first, then the ones the tool knows, best answers first.
+    $chat = @($chat | Sort-Object { -not ($saved -and $_.alias -eq $saved) }, { $i = [array]::IndexOf($script:LocalModels, "$($_.alias)"); if ($i -lt 0) { 99 } else { $i } }, { -not $_.loaded })
     foreach ($v in $chat) {
         if ($avoid -contains $v.variantId) { if (-not $bad) { $bad = $v.alias }; continue }
         if (-not $v.loaded) { [void](Invoke-Tool $Exe "model load $(ConvertTo-NativeArgument $v.variantId)" 180) }
@@ -114,14 +120,17 @@ function Find-FoundryVariant {
             }
         }
     }
-    if ($bad) { $script:LocalAiProblem = "The local AI model $bad writes unreadable text on the graphics chip of this computer. Open Settings > AI settings and choose the local AI again: the tool then downloads the version for the processor." }
+    if ($bad) { $script:LocalAiProblem = "The local AI model $bad writes unreadable text on this computer. Open Settings > AI settings, choose the local AI again and take another model." }
 }
 
 function Find-FoundryModel {
     # A model that is in memory, otherwise a downloaded one, which is loaded first. Returns Url and Model, or nothing.
     param([string]$Exe, [string]$Wanted)
     $base = Get-FoundryUrl $Exe; if (-not $base) { $script:LocalAiProblem = 'Foundry Local is installed, but it did not start. Run "foundry server restart" in a new window and try again.'; return }
-    $new = Get-FoundryList $Exe 'cache list'; if ($new) { return Find-FoundryVariant $Exe $base $new.List $Wanted }
+    $new = Get-FoundryList $Exe 'cache list'
+    # Never load a model by its short name here: Foundry Local would take the version for the graphics chip.
+    if ($new -and $new.Slow) { $script:LocalAiProblem = 'The local AI is still starting: it did not list its models within 3 minutes. Click Ask AI again in some minutes.'; return }
+    if ($new) { return Find-FoundryVariant $Exe $base $new.List $Wanted }
     # Older versions of Foundry Local.
     $saved = Get-LocalAiModel
     $choose = { param($names) if ($Wanted) { Select-ChatModel $names $Wanted } else { $m = if ($saved) { Select-ChatModel $names $saved }; if ($m) { $m } else { Select-ChatModel $names '' } } }
@@ -157,7 +166,10 @@ function Get-Hardware {
 function Get-ModelOffer {
     # The offered models with size and license from the list of Foundry Local. Without the list only the names are known.
     param([string]$Base, $Hardware, [string]$Exe)
+    $script:LocalAiProblem = ''
     $new = if ($Exe) { Get-FoundryList $Exe 'model list' }
+    # A slow list is not an old version: the short name would let Foundry Local take the version for the graphics chip, so nothing is offered now.
+    if ($new -and $new.Slow) { $script:LocalAiProblem = 'The local AI is still starting: it did not list its models within 3 minutes. Try again in some minutes.'; return @() }
     # Only the versions for the processor: on some graphics chips a model writes unreadable text.
     $list = @(); if ($new) { $list = @($new.List | Where-Object { $_.device -eq 'Cpu' }) } else { try { $j = ConvertFrom-Json -InputObject (Invoke-LocalApi "$Base/foundry/list" '' 60); $list = @(if ($j -isnot [array] -and $j.models) { $j.models } else { $j }) } catch { Write-Verbose 'The list of models is not readable.' } }
     $list = @($list | Where-Object { $_ -and $_.alias })
@@ -211,6 +223,7 @@ function Connect-LocalAi {
     $base = Get-FoundryUrl $exe
     if (-not $base) { Write-Wrapped 'The local AI did not start. Run "foundry server restart" in a new window, then press C again.' '  ' '' 'Yellow'; return $false }
     $offer = @(Get-ModelOffer $base $hw $exe)
+    if (-not $offer.Count -and $script:LocalAiProblem) { Write-Wrapped $script:LocalAiProblem '  ' '' 'Yellow'; return $false }
     if (-not $offer.Count) { Write-Wrapped 'Foundry Local does not offer the models that the tool knows. Run "foundry model list" in a new window, download one, and start the tool with -AiModel and its name.' '  ' '' 'Yellow'; return $false }
     Write-Host ''; Write-Host '  Which model? A larger one explains errors better, but needs more memory and time.' -ForegroundColor Cyan
     for ($n = 0; $n -lt $offer.Count; $n++) {

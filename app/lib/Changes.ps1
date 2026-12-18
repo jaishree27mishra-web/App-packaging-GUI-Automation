@@ -260,6 +260,10 @@ function Get-Installation {
 function Update-Recorder {
     # Called in every round of the live list. Saves the changes of an installation about one minute after its end.
     param($Live)
+    if ($script:Background -and -not $script:Recorder) {
+        if (Test-Background) { return }
+        Add-Feed $Live (Get-Date) 'The background recorder has stopped. This window records the changes now.' 'Yellow'; [void](Start-Recorder $script:ChangePath)
+    }
     # The package is only on the device while Intune installs it: its scripts are kept for the tab Commands.
     if ($Live -and $Live.Session.Live) {
         if ($null -eq $script:PackageAdmin) { $script:PackageAdmin = [bool](Test-Admin) }
@@ -363,7 +367,10 @@ function Get-ChangeHead {
     if (-not $Folder -or -not (Test-Path -LiteralPath $Folder)) { return }
     Import-ChangeSource
     $filter = if ($Id) { "*_$(Get-ShortId $Id).changes" } else { '*.changes' }
-    foreach ($f in (Get-ChildItem -LiteralPath $Folder -Filter $filter -File | Sort-Object { ($_.BaseName -split '_')[-2] } -Descending)) { try { ConvertFrom-ChangeHead ([IntuneAppWatch.ChangeFile]::ReadHead($f.FullName)) $f.FullName } catch { Write-Verbose "Not readable: $($f.Name)" } }
+    # The own folder of the user, and the folder of the background recorder. When both noted the same installation, the recorder saw more.
+    $all = @(if ($script:SharedChangePath -and $Folder -eq $script:ChangePath) { Get-ChildItem -LiteralPath $script:SharedChangePath -Filter $filter -File -ErrorAction SilentlyContinue }); $have = @($all | ForEach-Object { $_.Name })
+    $all += @(Get-ChildItem -LiteralPath $Folder -Filter $filter -File | Where-Object { $have -notcontains $_.Name })
+    foreach ($f in ($all | Sort-Object { ($_.BaseName -split '_')[-2] } -Descending)) { try { ConvertFrom-ChangeHead ([IntuneAppWatch.ChangeFile]::ReadHead($f.FullName)) $f.FullName } catch { Write-Verbose "Not readable: $($f.Name)" } }
 }
 
 function Read-ChangeRecord {

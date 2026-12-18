@@ -1,22 +1,22 @@
-# Intune App Watch
+# Intune App Log Analyzer+AI
 
-by Jaishree
-
-![Intune App Watch window](docs/screenshot.png)
+![Intune App Log Analyzer+AI window](docs/screenshot.png)
 
 Shows live which apps Intune downloads and installs on this device. Pick an app, and the tool tells you why it failed or succeeded.
 It also records everything an installation changes: files, DLLs, registry keys, services, tasks and more.
 
 It only reads. It never changes Intune, logs or the app.
 
-**Jump to:** [Quick start](#quick-start) | [Window](#the-window) | [Console](#the-console-version) | [Changes](#everything-an-app-changes) | [Logs & solution](#logs--solution) | [Package check](#package-check) | [Settings](#settings) | [AI settings](#ai-settings-optional) | [Options](#options)
+The folder, the files and the scheduled task keep the old short name `IntuneAppWatch`, so an update of an installed version works.
+
+**Jump to:** [Quick start](#quick-start) | [Deploy with Intune](#deploy-with-intune) | [Window](#the-window) | [Console](#the-console-version) | [Changes](#everything-an-app-changes) | [Logs & solution](#logs--solution) | [Package check](#package-check) | [Settings](#settings) | [AI settings](#ai-settings-optional) | [Options](#options)
 
 ## Quick start
 
 At the top of the folder are only the start and setup files. The scripts are in `app`. Your data stays at the top: `Database`, `Reports`, `Changes` and `Logs`.
 
 1. Copy this folder to a local drive of the test VM, for example `C:\Tools\IntuneAppWatch`.
-   From GitHub: **Code > Download ZIP**. Right-click the ZIP, open **Properties**, select **Unblock**, then extract it.
+   From GitHub: download `Intune-App-Log-Analyzer-AI-2.2.0.zip` from [Releases](../../releases). Right-click the ZIP, open **Properties**, select **Unblock**, then extract it.
 2. Double-click `Setup-IntuneAppWatch.cmd`. You do not need administrator rights. See [Setup and execution policy](#setup-and-execution-policy).
 3. Double-click one of the start files below.
 4. Start an app in the Company Portal, or sync the device. The app appears in the list.
@@ -27,7 +27,62 @@ At the top of the folder are only the start and setup files. The scripts are in 
 | `Start-IntuneAppWatch-NoAdmin.cmd` | The window, without administrator rights, no prompt |
 | `Start-IntuneAppWatch-Console.cmd` | No window, everything as text |
 
-Start as administrator to get everything. See [Without administrator rights](#without-administrator-rights).
+Installed by Intune, the tool has a [background recorder](#background-recorder): start it without administrator rights and you still get everything. Without the recorder, start as administrator. See [Without administrator rights](#without-administrator-rights).
+
+## Deploy with Intune
+
+Download `Intune-Package-2.2.0.zip` from [Releases](../../releases) and extract it. Upload `Install-IntuneAppWatch.intunewin` in the Intune admin center: **Apps** > **Windows** > **Create** > **Windows app (Win32)**. Set the install behavior to **System**. `Intune-Settings.md` in the ZIP explains every field.
+
+**Install command**
+
+```text
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File Install-IntuneAppWatch.ps1
+```
+
+With a group: only its members can read the records and pause the [recorder](#background-recorder). Without a group every user of the device can read the records, and only administrators can pause.
+
+```text
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File Install-IntuneAppWatch.ps1 -ReadGroup "DOMAIN\Group name"
+```
+
+| Option | What it does |
+| --- | --- |
+| `-ReadGroup "DOMAIN\Group"` | Only this group and administrators can read the records. The group can also pause the recorder |
+| `-PauseGroup "DOMAIN\Group"` | Only this group and administrators can pause the recorder |
+| `-NoPause` | Nobody can pause the recorder |
+| `-NoRecorder` | Installs the tool without the recorder |
+
+**Uninstall command**
+
+```text
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File Uninstall-IntuneAppWatch.ps1
+```
+
+The saved test results stay on the device. This command deletes them too:
+
+```text
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File Uninstall-IntuneAppWatch.ps1 -RemoveData
+```
+
+**Detection script**
+
+Choose **Use a custom detection script** and upload `Detect-IntuneAppWatch.ps1` from the ZIP, or save this text as a `.ps1` file. Set **Run script as 32-bit process on 64-bit clients** to **No** and **Enforce script signature check** to **No**.
+
+```powershell
+# Detection script for Intune: is Intune App Log Analyzer+AI 2.2.0 or newer installed?
+# Exit code 0 and a line of text = installed. Exit code 1 = not installed.
+$want = [version]'2.2.0'
+$base = [Microsoft.Win32.RegistryKey]::OpenBaseKey('LocalMachine', 'Registry64')
+$key = $base.OpenSubKey('SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\IntuneAppWatch')
+if (-not $key) { exit 1 }
+$have = "$($key.GetValue('DisplayVersion'))" -as [version]
+$root = "$($key.GetValue('InstallLocation'))"
+if ($have -and $have -ge $want -and $root -and (Test-Path -LiteralPath (Join-Path $root 'app\Watch-IntuneApp.ps1'))) {
+    Write-Output "Intune App Log Analyzer+AI $have is installed."
+    exit 0
+}
+exit 1
+```
 
 ## The window
 
@@ -51,7 +106,11 @@ The tab **Changes** also has:
 - **What was checked:** every log, event log, registry key and folder the tool looked at, with the number of hits. If nothing was installed, it says why.
 - **Compare with the last version:** what changed between the two newest recorded installations of the app: files, DLL versions, services, tasks, uninstall entries, firewall rules, recommended detection rule. If the app ID changed, the tool matches by name.
 
-**Settings** (button at the top, next to the title): all tools and settings of the tool. See [Settings](#settings).
+**Settings** (button at the top): all tools and settings of the tool. See [Settings](#settings).
+**Analyze logs of another machine** (button next to it): see [below](#analyze-logs-of-another-machine).
+**About** (next to the name): version and developer.
+
+Pages, lists and messages move softly, and the mouse wheel glides. If animations are turned off in Windows (**Settings > Accessibility > Visual effects**), everything changes at once.
 
 | Key | Action |
 | --- | --- |
@@ -87,7 +146,7 @@ The button works for every app, also while it is still installing. The folder is
 - You only get results of installations that end while the tool runs, not of the regular Intune checks.
 - Switch off: **Settings** > **Notifications**, or start with `-NoNotice`. "Do not disturb" in Windows hides them too.
 
-**Feedback.** **Settings** > **Feedback**. Write what went wrong or what would help. Your mail app opens with a finished mail to Jaishree (`jaishree-singh@hcl.com`). You click Send there.
+**Feedback.** **Settings** > **Feedback**. Write what went wrong or what would help. Your mail app opens with a finished mail to the developer. You click Send there.
 The tool sends nothing by itself. It adds only its version, the Windows build, the PowerShell version, and if it runs as administrator.
 
 ## The console version
@@ -144,6 +203,31 @@ The clock at the top moves every second. "Latest activity" shows what happened l
 - Logs, installer logs, detection rules, articles, AI and database work the same.
 - Only the Intune status in the registry cannot be read. The report tells you if an event log could not be read either.
 - If the tool folder is write-protected, reports, database and lists of changes are saved in `%LOCALAPPDATA%\IntuneAppWatch`.
+- With the background recorder the Intune status and the full list of changes are there too.
+
+### Background recorder
+
+The Intune package installs a scheduled task, "Intune App Watch recorder". It runs as SYSTEM from the start of Windows, so the engineers need no administrator password and the tool does not have to be open.
+
+- It writes down what every Intune installation changes, keeps the package scripts and copies the Intune status from the registry. The window shows it about one to two minutes after an installation.
+- It only reads the device. It runs no installation, no detection script, no web search and no AI, and it sends nothing.
+- It writes only to the tool folder: `Changes\<computer name>`, `Recorder` and `Logs`. Only administrators can change these files.
+- Passwords and keys are hidden by their name. Records older than 90 days are deleted, and only the newest 10 of every app are kept.
+- A record can contain file names of other users of the device. The install option `-ReadGroup` limits who can read it.
+- If it stops, Windows starts it again within 15 minutes. Until then the window records by itself while it is open.
+- **Settings > Self-check** shows if it works.
+- The copy of the tool that you start from a folder has no recorder.
+
+#### Pause the recorder
+
+Closing Intune App Log Analyzer+AI does not stop the recorder. To stop it for some time, click **Pause recorder** at the bottom left, or **Settings > Pause recorder...**. Choose 1 hour, 2 hours, 8 hours or until the next restart.
+
+- While it is paused, a yellow bar shows until when. Installations are not recorded in that time, also not by an open window.
+- It starts again by itself, at the latest after 8 hours, and always after a restart. **Start recorder again** in the yellow bar starts it at once.
+- In 24 hours it can be paused for at most 8 hours in total.
+- A pause during an installation: the list of changes of that app is marked as not complete. An app that was installed during the pause says "Not recorded".
+- Only the group that your IT chose in the Intune package can pause it. For others the button is grey. Without a group only administrators can, in a window that was started as administrator.
+- The window can only say "pause" with one of these times, or "start again". It never gets rights on the task, the scripts or the records. Each pause is written to `Recorder\recorder.log`, without the name of the user.
 
 ## Apps of Configuration Manager
 
@@ -179,7 +263,7 @@ For every app you open, a full HTML report is saved in `Reports`.
 
 ## Everything an app changes
 
-Keep the live window open while Intune installs. About one minute after the end, the list of changes is saved.
+With the [background recorder](#background-recorder) every installation is recorded. Without it, keep the live window open while Intune installs. About one to two minutes after the end, the list of changes is saved.
 The analysis then shows it. `L` creates a report with a filter and an Excel list (CSV) in `Reports`.
 
 | What | Details |
@@ -197,8 +281,8 @@ Do the same with the uninstallation and the same name. You then see what stays o
 Good to know:
 
 - Windows does not say which program made a change. The list contains everything that happened during the installation. Known places of Windows, virus scanners and browsers are left out, or only marked in the Excel list. Do not work with other programs on the VM during a test.
-- If the tool was not open during the installation, `L` searches the drive and the registry for that time. Removed files, removed keys and earlier values are then missing.
-- Start the tool as administrator. Without these rights, some protected registry keys and other users are missing.
+- If nothing was recording during the installation, `L` searches the drive and the registry for that time. Removed files, removed keys and earlier values are then missing.
+- Without the background recorder, start the tool as administrator. Otherwise some protected registry keys and other users are missing.
 - Values that look like a password or license key are hidden by their name. Read a report before you give it to others.
 - The lists are in `Changes\<computer name>`, the newest 10 of every app. They are not sent to the internet or to an AI.
 - Switch off: `-NoChanges`.
@@ -253,7 +337,7 @@ The tab right of **Changes**. It shows what the package runs, from the Intune po
 | `PSADT log of this run` | The toolkit log of the last attempt |
 | `Read me.txt` | What is in the folder, and what is missing and why |
 
-- Intune deletes the package (`C:\Windows\IMECache\<app id>_<revision>`) after the installation. The tool keeps the script files while Intune installs, so start it **as administrator before** the installation. They are kept in `Changes\<computer>\Package scripts`. The toolkit module itself and binaries are not kept.
+- Intune deletes the package (`C:\Windows\IMECache\<app id>_<revision>`) after the installation. The background recorder keeps the script files while Intune installs. Without it, start the tool **as administrator before** the installation. They are kept in `Changes\<computer>\Package scripts`. The toolkit module itself and binaries are not kept.
 - Passwords and keys are masked in every file. Read the files before you give them to others.
 
 - The score in small print uses the rules of the package check: silent switch, log switch, quotes, paths, secrets, uninstall by product code.
@@ -269,7 +353,7 @@ The tab right of **Commands**. It works without internet and without AI. For a f
 | Block | Content |
 | --- | --- |
 | Solution | The cause in one sentence. The steps, most likely fix first. Commands to copy. The certainty (high, medium, low) and why. Every step names its source: a log line, a Microsoft article, a blog, a fix from your database, or the AI |
-| What is known, and the next test | What the logs prove, what is not the cause, and the next test with a command. The tool never ends with "unknown" |
+| What is known, and the next test | What the logs prove, what is not the cause, and the next test with the real command of the app, ready for `psexec`. The tool never ends with "unknown" |
 | Logs analysed | Closed at first: click the title to open it. One line per log: time range, lines read, lines about this app, errors |
 | Decisive lines | The lines that decide the result, in time order, with file and line number. The first real error is marked |
 | Not analysed | Logs that were missing or not readable, and why. "Not checked" is never shown as "nothing found" |
@@ -294,7 +378,7 @@ The certainty comes from fixed rules, never from how sure an AI sounds. The firs
 | # | Certainty | Rule |
 | --- | --- | --- |
 | 1 | high | You confirmed a fix with "It worked" for the same specific error, the same app and the same version |
-| 2 | high | AppLocker or App Control logged a block of a file of this app in the attempt time |
+| 2 | high | AppLocker or App Control logged a block of a file of this app in the attempt time. A file of this app is: its package folder, its setup file, its product code, or a file that this attempt wrote. Blocks of other programs are shown, but never as the cause |
 | 3 | medium | The MSI log names error 1720 or 1722: a custom action of the vendor failed |
 | 4 | high | The MSI log of this attempt names a Windows Installer error |
 | 5 | high | Detection stage: the detection rule was compared with this device and does not match |
@@ -311,7 +395,7 @@ The certainty comes from fixed rules, never from how sure an AI sounds. The firs
 
 ### How the AI is asked and checked
 
-The AI gets numbered facts: **E** from this device, **A** from articles. Its rules:
+The AI gets numbered facts: **E** from this device, **A** from articles. The result that the tool itself found has no number, and what the tool ruled out is no proof for a cause. Its rules:
 
 1. E facts win. An article only explains, it never proves.
 2. Exit code 0 is not "installed". Only the detection rule says that.
@@ -337,34 +421,48 @@ It checks:
 
 A check that could not run is listed as **not checked**, never as passed. A password is reported, but never shown.
 
+### When is a package "Ready for production"?
+
+One test is not enough. The tool must have seen these three runs on a test device, in this order:
+
+1. **Install** the app while the tool runs.
+2. **Uninstall** it while the tool runs. The tool then knows what is left behind.
+3. **Install it again**, and start the app once.
+
+- Only runs of the **same app ID and the same revision** count. After a change of the app in Intune, test it again.
+- If the newest uninstall or install failed, an older good run does not count.
+- An install run cannot know what is left behind, and an uninstall run cannot check signatures. The tool takes these results from the newest saved run of the other kind and shows its date.
+- Without these three runs the best answer is **Ready with remarks**. The line **Lifecycle** names what is missing.
+
 ## Settings
 
-The **Settings** button at the top of the window, next to the title, opens these tools:
+The **Settings** button at the top of the window opens these tools:
 
 | Settings | What it does |
 | --- | --- |
 | Known errors on this machine | Errors of the apps tested on this computer, how often they happened, and the fixes that worked |
 | Device overview | How many apps work, failed, wait, are unclear or are not for this device, grouped by reason, and the apps to look at first. **Save as HTML and CSV** writes both to the reports folder |
-| Analyze logs of another machine | Opens a diagnostics ZIP of Intune or copied logs in a second window. See [below](#analyze-logs-of-another-machine) |
 | Self-check | What the tool can read and use on this device. See [Self-check](#self-check) |
 | Certainty rules | The 15 fixed rules for high, medium and low. See [Certainty rules](#certainty-rules) |
 | Analyze app before packaging | Records what a setup that you start yourself changes, without Intune. See [Everything an app changes](#everything-an-app-changes) |
 | AI settings | Sets up the free local AI or Copilot. See [AI settings](#ai-settings-optional) |
 | Reports folder | Opens the folder with the saved reports |
-| Feedback | A finished mail to Jaishree. See [Notifications and feedback](#notifications-and-feedback) |
+| Feedback | A finished mail to the developer. See [Notifications and feedback](#notifications-and-feedback) |
+| About | Version and developer |
 | Notifications | Windows notifications on or off |
 
 Every tested run is still saved on this computer, with the facts for an approval (tested as, run as, Windows build, Intune agent version, SHA-256 of the report). With `-EvidencePath \\server\share\Evidence` every run is also written there as a JSON file. Never share one SQLite database between VMs.
 
 ### Analyze logs of another machine
 
-**Settings > Analyze logs of another machine** opens logs of another device in a second window: a diagnostics ZIP from Intune ("Collect diagnostics"), a Download logs folder, or copied Intune logs. Choose the ZIP, or AppWorkload.log or Information.txt of the copied logs.
+The button **Analyze logs of another machine**, next to **Settings**, opens logs of another device in a second window: a diagnostics ZIP from Intune ("Collect diagnostics"), a Download logs folder, or copied Intune logs. Choose the ZIP, or AppWorkload.log or Information.txt of the copied logs.
 
+- The name of the other device is always at the top of the window, in the window title and in the report, with the day the logs were collected. It comes from `Information.txt`, the name of the ZIP, or the event logs.
 - The second window opens at once and shows each step: unpacking, reading the logs, then the app list.
 - Only the files the tool reads are unpacked: Intune logs, event logs, registry exports and the app logs of Configuration Manager. For a 1 GB diagnostics package that is about 200 MB. The list is ready after about 15 seconds.
 - The ZIP is unpacked to `%TEMP%\IntuneAppWatch\Collected`. The ZIP itself is not changed. Opening the same ZIP again skips the unpacking.
 - Event logs (.evtx), registry exports (.reg) and "Installed programs.csv" are labelled "from the collected package".
-- Copied logs never go into the database of this computer. They never mark an error as solved. The time zone of the other device is not known, so times are shown as written in the logs.
+- Copied logs never go into the database of this computer. They never mark an error as solved. Times are shown as written in the logs. The tool names the time zone of the other device when `Information.txt` has it. "Now" is the last line of all copied logs.
 - If the second window cannot start, the first window says so.
 - In the console: `-LogPath`. See [Options](#options).
 
@@ -372,7 +470,7 @@ Every tested run is still saved on this computer, with the facts for an approval
 
 **Settings > Self-check**, or `.\app\Watch-IntuneApp.ps1 -SelfCheck` in the console. It checks:
 
-- Are the Intune logs readable? Does the tool run as administrator?
+- Are the Intune logs readable? Does the tool run as administrator? Does the background recorder work?
 - Which event logs are readable? Does the internet work? Which AI is ready?
 - Is the database open? Does Windows block a script? Are there errors of the tool?
 
@@ -435,7 +533,7 @@ An AI model runs on the VM itself. No license, no sign-in, and your logs do not 
 3. Choose a model. The tool shows the size and the license of each model and marks the one that fits the memory of this computer.
 4. The tool downloads the model and tests it with a short question. After that it is used automatically.
 
-With Foundry Local 0.14 or newer the tool downloads only the version for the processor (CPU), because on some graphics chips a model writes unreadable text.
+With Foundry Local 0.14 or newer the tool downloads only the version for the processor (CPU), because on some graphics chips a model writes unreadable text or the AI program crashes. A version for the graphics chip that is already on the computer is not used.
 
 | Model | Download (CPU) | Good for |
 | --- | --- | --- |
@@ -453,7 +551,9 @@ With Foundry Local 0.14 or newer the tool downloads only the version for the pro
 **Good to know**
 
 - The download needs the internet and, depending on the model, up to several GB of free space. The questions work without the internet.
-- On a VM without a graphics card an answer can take a few minutes. Small models make more mistakes, so check the answer.
+- An answer takes a few minutes, on a slow VM up to 15. Then the tool stops and shows what is there. Small models make more mistakes, so check the answer.
+- The size of the app does not matter: the tool picks the facts that count (first error, command, rules that do not match), so the question stays short also for a big suite with huge logs.
+- The first question after a restart of the computer takes longer, because Foundry Local starts first.
 - If your company blocks winget, deploy "Microsoft Foundry Local" in another way. The tool finds it.
 - Ollama works too: start it with any small local model, and the tool finds it.
 - If you reset the VM to a snapshot, do this setup once before you take the snapshot.
