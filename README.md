@@ -31,7 +31,7 @@ Installed by Intune, the tool has a [background recorder](#background-recorder):
 
 ## Deploy with Intune
 
-Download `Intune-Package-2.2.0.zip` from [Releases](../../releases) and extract it. Upload `Install-IntuneAppWatch.intunewin` in the Intune admin center: **Apps** > **Windows** > **Create** > **Windows app (Win32)**. Set the install behavior to **System**. `Intune-Settings.md` in the ZIP explains every field.
+Open the folder [Intunewin package](Intunewin%20package), select `Install-IntuneAppWatch.intunewin` and click **Download raw file**. Or download `Intune-Package-2.2.0.zip` from [Releases](../../releases), it has the same files. Upload the `.intunewin` file in the Intune admin center: **Apps** > **Windows** > **Create** > **Windows app (Win32)**. Set the install behavior to **System**. `Intune-Settings.md` in the same folder explains every field.
 
 **Install command**
 
@@ -66,7 +66,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File Uninstall-IntuneAppWatch
 
 **Detection script**
 
-Choose **Use a custom detection script** and upload `Detect-IntuneAppWatch.ps1` from the ZIP, or save this text as a `.ps1` file. Set **Run script as 32-bit process on 64-bit clients** to **No** and **Enforce script signature check** to **No**.
+Choose **Use a custom detection script** and upload `Detect-IntuneAppWatch.ps1` from the folder `Intunewin package/Scripts`, or save this text as a `.ps1` file. Set **Run script as 32-bit process on 64-bit clients** to **No** and **Enforce script signature check** to **No**.
 
 ```powershell
 # Detection script for Intune: is Intune App Log Analyzer+AI 2.2.0 or newer installed?
