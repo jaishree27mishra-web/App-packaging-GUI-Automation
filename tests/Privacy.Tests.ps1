@@ -156,6 +156,17 @@ Describe 'Masking of single texts' {
         Hide-Secret "-Password 'Sup3r S3cret' /qn" | Should -Be '-Password <SECRET> /qn'
         Hide-Secret "PWD=`"x`nnext line" | Should -Be "PWD=<SECRET>`nnext line"
     }
+    It 'masks secrets in package scripts that have no name in front' {
+        Hide-Secret '(ConvertTo-SecureString "S3cr3t!x" -AsPlainText -Force)' | Should -Be '(ConvertTo-SecureString <SECRET> -AsPlainText -Force)'
+        Hide-Secret 'net use Z: \\srv\share Hunter2x /user:corp\svc' | Should -Be 'net use Z: \\srv\share <SECRET> /user:corp\svc'
+        Hide-Secret 'net use \\srv\share /persistent:no' | Should -Be 'net use \\srv\share /persistent:no'
+        Hide-Secret 'Authorization = "Bearer eyJhbGciOiJIUzI1NiJ9.abc.def"' | Should -Be 'Authorization = "Bearer <SECRET>"'
+        Hide-Secret 'setup.exe /S /CREDENTIAL="corp\svc:Hunter2x"' | Should -Be 'setup.exe /S /CREDENTIAL=<SECRET>'
+        Hide-Secret 'setup.exe -pw abc123 /S' | Should -Be 'setup.exe -pw <SECRET> /S'
+        Hide-Secret 'setup.exe /sn ABCD-1234' | Should -Be 'setup.exe /sn <SECRET>'
+        Hide-Secret 'Deploy.exe -AccessToken eyJhbGciOi' | Should -Be 'Deploy.exe -AccessToken <SECRET>'
+        Hide-Secret 'msiexec /p patch.msp /qn' | Should -Be 'msiexec /p patch.msp /qn' -Because 'a patch file is no secret'
+    }
     It 'masks the app name without its version and in file names' {
         $w = Get-RedactionList @() 'Contoso Reader 1.0'
         Protect-Text 'Contoso Reader, Contoso_Reader_1.0.msi, ContosoReader.exe' $w | Should -Not -Match 'Contoso'

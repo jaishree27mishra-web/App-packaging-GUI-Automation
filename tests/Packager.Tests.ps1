@@ -866,3 +866,93 @@ Describe 'R18-7 The next test runs the real command of the app' {
     It 'keeps the own switches of a PSADT command and only opens its window' { $c = Get-TestLine 'Deploy-Application.exe -DeploymentType Install -DeployMode Silent -AllowRebootPassThru' -Setup 'Deploy-Application.exe'; $c | Should -Match 'psexec\.exe -s -i Deploy-Application\.exe -DeploymentType Install -DeployMode Interactive -AllowRebootPassThru' }
     It 'works when the command is not in the logs' { Get-TestLine '' | Should -Match 'msiexec\.exe /i "ContosoReader\.msi" /qn /l\*v' }
 }
+
+Describe 'Audit of 21 December 2026' {
+    It 'judges an install by the intent it ran with, after the assignment changed to Uninstall' {
+        $d = Join-Path $TestDrive ([guid]::NewGuid())
+        [void](New-FakeLog $d ($Begin + $Run + '[Win32App] lpExitCode 0' + $Found + '[Win32App][ExecutionActionHandler] Handler completed with action status: Success.'))
+        $p2 = New-FakePolicy -Intent 4; $p2.Version = 2
+        [void](New-FakeLog $d @('[Win32App][V3Processor] Processing subgraph with app ids: {A}', $Found) -Policies @($p2) -Start '2026-12-10 11:00:00')
+        $s = New-Session $d 30; $st = Get-AppState $s $AppA; $v = Get-Verdict $st ([datetime]'2026-12-10 11:05')
+        $v.Status | Should -Be 'SUCCESS'; $v.Headline | Should -Not -Match 'Uninstall'
+    }
+    It 'counts check-in lines as time for copied logs, so a hung installer is over its limit' {
+        $d = Join-Path $TestDrive ([guid]::NewGuid())
+        [void](New-FakeLog $d ($Begin + $Run + '+7200' + '[Win32App] ---------- application poller starts. ----------' + '[Win32App] Requesting required apps' + '+60' + '[Win32App] ---------- application poller stopped. ----------'))
+        $s = New-Session $d 30; $st = Get-AppState $s $AppA; $v = Get-Verdict $st (Get-SessionNow $s $st)
+        $v.Status | Should -Be 'FAILED'; $v.Headline | Should -Match '60 minutes'
+    }
+    It 'gives the ESP advice for a failed app during Autopilot' {
+        $r = Get-Scenario (@('[Win32App] EspPhase: DeviceSetup {A}') + $Begin + $Run + '[Win32App] lpExitCode 1603' + $Failed)
+        $r.Verdict.Status | Should -Be 'FAILED'; @($r.Verdict.Fix | Where-Object { $_ -like 'In ESP*' }).Count | Should -Be 1
+    }
+    It 'does not take a PSADT command that completed successfully as the failure' {
+        $t = "[12-10-2026 10:00:00.000+60] [Install] [Start-ADTProcess] [Info] :: Executing [C:\Windows\IMECache\x\Files\setup.exe /S]...`r`n[12-10-2026 10:01:00.000+60] [Install] [Start-ADTProcess] [Success] :: Execution completed successfully with exit code [1].`r`n[12-10-2026 10:01:05.000+60] [Finalization] [Close-ADTSession] [Success] :: [Contoso] install completed in [65] seconds with exit code [0]."
+        $f = Get-PsadtFinding $t; $f.Code | Should -BeNullOrEmpty; $f.ExitCode | Should -Be 0
+    }
+    It 'finds the quoted log path <C>' -ForEach @(
+        @{ C = 'msiexec /i "App.msi" /qn /l*v "C:\Windows\Logs\Software\My App Install.log"'; Want = 'C:\Windows\Logs\Software\My App Install.log' }
+        @{ C = 'setup.exe /s /v"/l*v \"C:\a b\c.log\" /qn"'; Want = 'C:\a b\c.log' }
+        @{ C = 'msiexec /i a.msi /l*v C:\L\a.log'; Want = 'C:\L\a.log' }
+    ) { Get-CommandLogPath $C | Should -Contain $Want }
+    It 'checks a 32-bit file rule on System32 in SysWOW64' -Skip:(-not [Environment]::Is64BitOperatingSystem) {
+        Expand-RulePath '%windir%\System32\x.dll' $true | Should -Be (Join-Path $env:windir 'SysWOW64\x.dll')
+        Expand-RulePath '%windir%\System32\drivers\etc\hosts' $true | Should -Be (Join-Path $env:windir 'System32\drivers\etc\hosts')
+        Expand-RulePath '%windir%\System32\x.dll' $false | Should -Be (Join-Path $env:windir 'System32\x.dll')
+    }
+    It 'shows exit code 0 without a Windows error code' { (Get-ErrorInfo 0).Display | Should -Be '0' }
+}
+
+Describe 'Open audit findings of 21 December 2026' {
+    It 'reads <T> on a <Culture> device as <Want>' -ForEach @(
+        @{ T = '12/10/2026 2:27:23 AM'; Culture = 'en-GB'; Want = '2026-12-10' }
+        @{ T = '25/12/2026 14:00:00'; Culture = 'en-US'; Want = '2026-12-25' }
+        @{ T = '05/12/2026 14:00:00'; Culture = 'en-GB'; Want = '2026-12-05' }
+        @{ T = '05/12/2026 14:00:00'; Culture = 'en-US'; Want = '2026-05-12' }
+        @{ T = '05-12-2026 10:00:00 AM'; Culture = 'en-US'; Want = '2026-12-05' }
+    ) {
+        $old = [Threading.Thread]::CurrentThread.CurrentCulture
+        try { [Threading.Thread]::CurrentThread.CurrentCulture = $Culture; (ConvertTo-LooseDate $T).ToUniversalTime().ToString('yyyy-MM-dd', [cultureinfo]::InvariantCulture) | Should -Be $Want }
+        finally { [Threading.Thread]::CurrentThread.CurrentCulture = $old }
+    }
+    It 'still reads an ISO date with a negative offset' { (ConvertTo-LooseDate '2026-05-12T10:00:00-05:00').ToUniversalTime().ToString('yyyy-MM-dd HH:mm', [cultureinfo]::InvariantCulture) | Should -Be '2026-05-12 15:00' }
+    It 'keeps the registry changes of a finished scan, with 0, 1 or more items' -ForEach @(@{ N = 0 }, @{ N = 1 }, @{ N = 3 }) {
+        Import-ChangeSource; $script:n = $N
+        $what = [pscustomobject]@{ Id = 'own-1'; Name = 'X'; Kind = 'Own'; Action = 'Install'; Start = (Get-Date).AddMinutes(-2); End = (Get-Date).AddMinutes(-1); From = (Get-Date).AddMinutes(-2); To = (Get-Date); ExitCode = '0'; Context = 'x'; Limit = 60 }
+        $scan = [pscustomobject]@{ Done = $true }; $scan | Add-Member ScriptMethod Compare { param($a, $b, $c, $d, $e) $l = New-Object 'System.Collections.Generic.List[IntuneAppWatch.FileFact]'; for ($i = 0; $i -lt $script:n; $i++) { $f = New-Object IntuneAppWatch.FileFact; $f.Group = 'Registry'; $f.State = 'Removed'; $f.Path = "HKLM\x$i"; $l.Add($f) }; , $l }
+        $r = New-ChangeRecord $what (New-Object IntuneAppWatch.FileList) $scan $null; $r.Items.Count | Should -Be $N; $r.Complete | Should -BeTrue
+    }
+    It 'sends only plain words of an error line to the article search' {
+        Mock Get-DecisiveLine { @([pscustomobject]@{ First = $true; Text = 'Exception: Login failed for user svc_contosoapp on server sqlprod01.corp.fabrikam.local' }) }
+        $q = Get-ErrorQuery ([pscustomobject]@{ State = [pscustomobject]@{ Name = 'Contoso Reader 1.0' } })
+        $q | Should -Not -Match 'svc_|sqlprod|fabrikam'; $q | Should -Match 'Login failed'
+    }
+    It 'keeps only references of the prompt and removes links in Commands AI answers' {
+        $r = ConvertFrom-CommandAiAnswer "SUGGESTION: [E42] Get the fix from https://example.invalid/fix.exe`nSUGGESTION: [E2] Add /L*v to the MSI command." "[E1] x`n[E2] y"
+        $r.Suggestions[0].Text | Should -Not -Match 'https'; @($r.Suggestions[0].Refs).Count | Should -Be 0; $r.Suggestions[1].Refs | Should -Be 'E2'
+    }
+    It 'keeps a formula in a CSV cell as text' { Protect-CsvCell '=HYPERLINK("x")' | Should -Be "'=HYPERLINK(`"x`")"; Protect-CsvCell "`t=1" | Should -Be "'`t=1"; Protect-CsvCell 'Contoso' | Should -Be 'Contoso' }
+    It 'counts error events by their level number, in every language' {
+        Test-ErrorEvent ([pscustomobject]@{ Level = 'Erreur'; LevelValue = 2 }) | Should -BeTrue
+        Test-ErrorEvent ([pscustomobject]@{ Level = 'Avertissement'; LevelValue = 3 }) | Should -BeFalse
+        Test-ErrorEvent ([pscustomobject]@{ Level = 'Error' }) | Should -BeTrue
+    }
+    It 'hides values of user hives and secrets by name or by text' {
+        Import-ChangeSource
+        [IntuneAppWatch.RegScan]::Mask('HKU\S-1-5-21-1-2-3-1001\Software\Contoso', 'Theme', 'Dark') | Should -Be '(user value, 4 characters)'
+        [IntuneAppWatch.RegScan]::Mask('HKLM\SOFTWARE\Contoso', 'ConnectionString', 'Server=x') | Should -Be '(hidden)'
+        [IntuneAppWatch.RegScan]::Mask('HKLM\SOFTWARE\Contoso', 'Url', 'https://bob:hunter2@srv/x') | Should -Be '(hidden)'
+        [IntuneAppWatch.RegScan]::Mask('HKLM\SOFTWARE\Contoso', 'InstallDir', 'C:\Program Files\Contoso') | Should -Be 'C:\Program Files\Contoso'
+        [IntuneAppWatch.RegScan]::Mask('HKLM\SOFTWARE\Contoso', 'Code', '6F9619FF-8B86-D011-B42D-00C04FC964FF') | Should -Be '6F9619FF-8B86-D011-B42D-00C04FC964FF' -Because 'a GUID is no secret'
+        [IntuneAppWatch.RegScan]::Mask('HKLM\SOFTWARE\Contoso', 'Style', 'Design: compact') | Should -Be 'Design: compact'
+    }
+    It 'ends the setup and the programs it started, but not an older program with a reused ID' {
+        $t0 = [datetime]'2026-12-21 10:00'
+        Mock Get-CimInstance { @([pscustomobject]@{ Name = 'cmd.exe'; ProcessId = 10; ParentProcessId = 1; CommandLine = 'cmd.exe /d /s /c "set IAW_RUN=IntuneAppWatch-Run-abc&& setup.exe"'; CreationDate = $t0 }
+            [pscustomobject]@{ Name = 'setup.exe'; ProcessId = 11; ParentProcessId = 10; CommandLine = 'setup.exe'; CreationDate = $t0.AddSeconds(1) }
+            [pscustomobject]@{ Name = 'old.exe'; ProcessId = 13; ParentProcessId = 11; CommandLine = 'x'; CreationDate = $t0.AddSeconds(-50) }) }
+        Mock Stop-Process { }
+        Stop-SystemRunTree 'IntuneAppWatch-Run-abc'
+        Should -Invoke Stop-Process -Times 2 -Exactly; Should -Invoke Stop-Process -ParameterFilter { $Id -eq 13 } -Times 0 -Exactly
+    }
+}

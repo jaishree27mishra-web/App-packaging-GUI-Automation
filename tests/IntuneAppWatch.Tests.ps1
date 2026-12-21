@@ -103,6 +103,7 @@ Describe 'Apps of Configuration Manager' {
     It 'success without detection is a failure with the code of Configuration Manager' { $r = Get-CmResult ((Get-CmStart) + $CmNo + $CmWait + $CmOk + $CmNo + $CmEnd); $r.Verdict.Status | Should -Be 'FAILED'; $r.Verdict.Code.Hex | Should -Be '0x87D00324' }
     It 'shows an uninstallation' { $r = Get-CmResult ((Get-CmStart 'Uninstall') + $CmYes + $CmWait + $CmOk + $CmNo + $CmEnd); $r.Verdict.Status | Should -Be 'SUCCESS'; $r.Verdict.Headline | Should -Be 'App was removed' }
     It 'knows a restart code' { $r = Get-CmResult ((Get-CmStart) + $CmNo + $CmWait + '    Process 4711 terminated with exitcode: 3010' + '    Matched exit code 3010 to a PendingSoftReboot entry in exit codes table.' + $CmYes + $CmEnd); $r.Verdict.Headline | Should -Be 'App was installed, restart needed' }
+    It 'waits for the restart after a reboot code without a discovery line' { $r = Get-CmResult ((Get-CmStart) + $CmNo + $CmWait + '    Process 4711 terminated with exitcode: 3010' + '    Matched exit code 3010 to a SoftReboot entry in exit codes table.' + $CmEnd); $r.Verdict.Status | Should -Be 'RESTART PENDING'; $r.Verdict.Tested | Should -BeFalse }
     It 'an app that is already there is not counted as an installation' { $r = Get-CmResult ((Get-CmStart) + $CmYes + $CmEnd); $r.State.Attempts.Count | Should -Be 0; $r.Verdict.Headline | Should -Match 'did not need to run' }
     It 'follows an installation live, and after a restart of the client in another thread' {
         $r = Get-CmResult ((Get-CmStart) + $CmNo + $CmWait); $r.Verdict.Status | Should -Be 'IN PROGRESS'; $r.Verdict.Stage | Should -Be 'Installer'; $l = New-LiveList $r.Session 7
@@ -867,7 +868,7 @@ Describe 'What an installation changes' {
             $b = [IntuneAppWatch.RegScan]::Start($place); $b.Wait(20) | Should -BeTrue; $r = $b.Compare($a, $from, (Get-Date), (Get-Date), [datetime[]]@($from.AddHours(-1), (Get-Date))); [IntuneAppWatch.RegScan]::Describe($r, 5)
         } finally { Remove-Item $k -Recurse -Force }
         $h = @{}; foreach ($i in $r) { $h[(Split-Path $i.Path -Leaf)] = $i }
-        $h['New'].State | Should -Be 'New'; $h['Old'].State | Should -Be 'Changed'; $h['Gone'].State | Should -Be 'Removed'; $h['Gone'].Detail | Should -Match '1 key'; $h['New'].Detail | Should -Match 'Folder = C:\\x'; $h['New'].Detail | Should -Not -Match 'ABC-123'
+        $h['New'].State | Should -Be 'New'; $h['Old'].State | Should -Be 'Changed'; $h['Gone'].State | Should -Be 'Removed'; $h['Gone'].Detail | Should -Match '1 key'; $h['New'].Detail | Should -Match 'Folder = \(user value, 4 characters\)'; $h['New'].Detail | Should -Not -Match 'ABC-123'
         $w = $b.Compare($null, $from, (Get-Date), (Get-Date), [datetime[]]@()); @($w | Where-Object { $_.State -ne 'Written' }).Count | Should -Be 0; @($w).Count | Should -BeGreaterThan 0
     }
     It 'compares services, PATH and other settings' {
