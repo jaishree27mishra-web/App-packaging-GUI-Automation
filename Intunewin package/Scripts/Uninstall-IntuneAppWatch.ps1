@@ -32,9 +32,11 @@ try {
         for ($i = 0; $i -lt 20 -and (Get-ScheduledTask -TaskName $TaskName).State -eq 'Running'; $i++) { Start-Sleep -Milliseconds 500 }
         Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false; Write-Log 'Background recorder removed.'
     }
+    # One-time tasks of a test run as SYSTEM that was cut off, and their copies of a package folder.
+    Get-ScheduledTask -TaskName 'IntuneAppWatch-Run-*' -ErrorAction SilentlyContinue | ForEach-Object { Stop-ScheduledTask -InputObject $_ -ErrorAction SilentlyContinue; Unregister-ScheduledTask -InputObject $_ -Confirm:$false -ErrorAction SilentlyContinue }
     # Only the files that the package brought. Nothing else in the folder is touched.
-    $items = @('app', 'docs', '_new', 'Recorder', 'README.md', 'LICENSE', 'Setup-IntuneAppWatch.cmd', 'Start-IntuneAppWatch.cmd', 'Start-IntuneAppWatch-NoAdmin.cmd', 'Start-IntuneAppWatch-Console.cmd', 'Uninstall-IntuneAppWatch.ps1')
-    if ($RemoveData) { $items += 'Database', 'Reports', 'Changes', 'Logs' }
+    $items = @('app', 'docs', '_new', '_old', 'Run', 'Recorder', 'README.md', 'LICENSE', 'Setup-IntuneAppWatch.cmd', 'Start-IntuneAppWatch.cmd', 'Start-IntuneAppWatch-NoAdmin.cmd', 'Start-IntuneAppWatch-Console.cmd', 'Uninstall-IntuneAppWatch.ps1')
+    if ($RemoveData) { $items += 'Database', 'Reports', 'Changes', 'Logs', 'Downloaded logs' }
     foreach ($i in $items) { $p = Join-Path $Root $i; if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Recurse -Force } }
     if (Test-Path -LiteralPath $Root) {
         $rest = @(Get-ChildItem -LiteralPath $Root -Force | ForEach-Object { $_.Name })

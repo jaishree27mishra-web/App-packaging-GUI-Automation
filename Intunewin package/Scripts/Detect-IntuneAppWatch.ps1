@@ -1,6 +1,6 @@
-# Detection script for Intune: is Intune App Log Analyzer+AI 2.2.0 or newer installed?
+# Detection script for Intune: is Intune App Log Analyzer+AI 2.3.0 or newer installed?
 # Exit code 0 and a line of text = installed. Exit code 1 = not installed.
-$want = [version]'2.2.0'
+$want = [version]'2.3.0'
 $base = [Microsoft.Win32.RegistryKey]::OpenBaseKey('LocalMachine', 'Registry64')
 $key = $base.OpenSubKey('SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\IntuneAppWatch')
 if (-not $key) { exit 1 }

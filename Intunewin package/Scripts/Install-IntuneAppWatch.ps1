@@ -5,9 +5,9 @@
 .DESCRIPTION
     Copies the tool to C:\Program Files\IntuneAppWatch, adds two Start menu entries and an entry in "Installed apps".
     An older version is replaced. Test results of the engineers (Database, Reports, Changes, Logs) are kept.
-    A scheduled task records installations in the background as SYSTEM, so the engineers do not need administrator rights.
+    A scheduled task records installations in the background as SYSTEM. Engineers in the group of -ReadGroup read its records without administrator rights.
 .PARAMETER ReadGroup
-    Who may read what the recorder has noted: name or SID of a group. Without it all users who can sign in to this device.
+    Who may read what the recorder has noted: name or SID of a group. Without it only administrators. Use "BUILTIN\Users" for every user who can sign in, as before version 2.3.
 .PARAMETER PauseGroup
     Who may pause the recorder for some hours: name or SID of a group. Without it the group of -ReadGroup, or only administrators when that is missing too.
 .PARAMETER NoPause
@@ -28,7 +28,7 @@ if ([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProces
 }
 
 $ErrorActionPreference = 'Stop'; $ProgressPreference = 'SilentlyContinue'
-$version = '2.2.0'
+$version = '2.3.0'
 if (-not $Root) { $Root = Join-Path $env:ProgramFiles 'IntuneAppWatch' }
 if (-not $StartMenu) { $StartMenu = Join-Path ([Environment]::GetFolderPath('CommonPrograms')) 'Intune App Log Analyzer+AI' }
 if (-not $LogFile) { $LogFile = Join-Path $env:ProgramData 'Microsoft\IntuneManagementExtension\Logs\IntuneAppWatch-Install.log' }
@@ -50,7 +50,7 @@ function Protect-Folder {
     $acl = New-Object Security.AccessControl.DirectorySecurity; $acl.SetAccessRuleProtection($true, $false)
     $full = @('S-1-5-18', 'S-1-5-32-544'); if ($AsUser) { $full += [Security.Principal.WindowsIdentity]::GetCurrent().User.Value }
     foreach ($sid in $full) { $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule (New-Object Security.Principal.SecurityIdentifier $sid), 'FullControl', 'ContainerInherit, ObjectInherit', 'None', 'Allow')) }
-    $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule $Reader, 'ReadAndExecute', 'ContainerInherit, ObjectInherit', 'None', 'Allow'))
+    if ($Reader) { $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule $Reader, 'ReadAndExecute', 'ContainerInherit, ObjectInherit', 'None', 'Allow')) }
     (Get-Item -LiteralPath $Path).SetAccessControl($acl)
 }
 
@@ -65,7 +65,8 @@ function Register-Recorder {
     Start-ScheduledTask -TaskName $TaskName
 }
 
-$new = Join-Path $Root '_new'
+$new = Join-Path $Root '_new'; $old = Join-Path $Root '_old'; $hadTask = $false
+$moved = [System.Collections.Generic.List[string]]::new(); $placed = [System.Collections.Generic.List[string]]::new()
 try {
     Write-Log "Install Intune App Log Analyzer+AI $version to $Root"
     $source = Join-Path $PSScriptRoot 'IntuneAppWatch'
@@ -73,8 +74,8 @@ try {
 
     # A wrong group name must stop the installation before anything is changed.
     $group = { param([string]$Name) if ($Name -match '^S-1-') { New-Object Security.Principal.SecurityIdentifier $Name } else { try { (New-Object Security.Principal.NTAccount $Name).Translate([Security.Principal.SecurityIdentifier]) } catch { throw "The group '$Name' was not found." } } }
-    $reader = New-Object Security.Principal.SecurityIdentifier 'S-1-5-32-545'
-    if ($ReadGroup) { $reader = & $group $ReadGroup }
+    # Without a group only administrators read the records: they can hold file names and changes of other users of the device.
+    $reader = if ($ReadGroup) { & $group $ReadGroup } else { $null }
     # The pause is never open for all users just because all users may read.
     $pauser = if ($PauseGroup) { & $group $PauseGroup } elseif ($ReadGroup) { $reader } else { $null }
 
@@ -83,11 +84,15 @@ try {
     [void](New-Item -ItemType Directory -Path $new -Force)
     Copy-Item -Path (Join-Path $source '*') -Destination $new -Recurse -Force
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'Uninstall-IntuneAppWatch.ps1') -Destination $new -Force
+    $hadTask = [bool](Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue)
     Stop-Recorder
+    # The old version is renamed, never deleted first: a rename of a file or folder in use fails as a whole, so it can be put back.
+    if (Test-Path -LiteralPath $old) { Remove-Item -LiteralPath $old -Recurse -Force }
+    [void](New-Item -ItemType Directory -Path $old -Force)
     foreach ($item in Get-ChildItem -LiteralPath $new -Force) {
         $target = Join-Path $Root $item.Name
-        if (Test-Path -LiteralPath $target) { Remove-Item -LiteralPath $target -Recurse -Force }
-        Move-Item -LiteralPath $item.FullName -Destination $target -Force
+        if (Test-Path -LiteralPath $target) { Move-Item -LiteralPath $target -Destination (Join-Path $old $item.Name) -Force; $moved.Add($item.Name) }
+        Move-Item -LiteralPath $item.FullName -Destination $target -Force; $placed.Add($item.Name)
     }
     Remove-Item -LiteralPath $new -Recurse -Force
     Get-ChildItem -LiteralPath $Root -Recurse -File -Include *.ps1, *.cmd | Unblock-File
@@ -108,7 +113,7 @@ try {
     if (-not $NoRecorder) {
         Protect-Folder (Join-Path $Root 'Changes') $reader
         Register-Recorder
-        Write-Log "Background recorder started. Its results can be read by: $(try { $reader.Translate([Security.Principal.NTAccount]).Value } catch { $reader.Value })"
+        Write-Log "Background recorder started. Its results can be read by: $(if (-not $reader) { 'administrators only' } else { try { $reader.Translate([Security.Principal.NTAccount]).Value } catch { $reader.Value } })"
         Write-Log "The recorder can be paused by: $(if ($NoPause) { 'nobody' } elseif ($pauser) { try { $pauser.Translate([Security.Principal.NTAccount]).Value } catch { $pauser.Value } } else { 'administrators only' })"
         Start-Sleep -Seconds 3; $t = Get-ScheduledTask -TaskName $TaskName; if ($t.State -ne 'Running') { Write-Log "WARNING: the recorder does not run (state $($t.State), last result $((Get-ScheduledTaskInfo -TaskName $TaskName).LastTaskResult)). The tool itself works." }
     }
@@ -123,10 +128,19 @@ try {
         foreach ($v in @('EstimatedSize', $size), @('NoModify', 1), @('NoRepair', 1)) { $r.SetValue($v[0], $v[1], [Microsoft.Win32.RegistryValueKind]::DWord) }
     }
     finally { $r.Close(); $base.Close() }
+    # Only now is the old version no longer needed.
+    Remove-Item -LiteralPath $old -Recurse -Force -ErrorAction SilentlyContinue
     Write-Log 'Installation finished. Exit code 0.'
     exit 0
 }
 catch {
     Write-Log "FAILED: $($_.Exception.Message) (line $($_.InvocationInfo.ScriptLineNumber)). Exit code 1."
+    # Put the old version back, so a failed update leaves the tool and its recorder as they were.
+    try {
+        foreach ($n in $placed) { $p = Join-Path $Root $n; if ($moved -contains $n -and (Test-Path -LiteralPath $p)) { Remove-Item -LiteralPath $p -Recurse -Force } }
+        foreach ($n in $moved) { $from = Join-Path $old $n; if (Test-Path -LiteralPath $from) { Move-Item -LiteralPath $from -Destination (Join-Path $Root $n) -Force } }
+        if ($moved.Count) { Write-Log "The old version was put back: $($moved -join ', ')." }
+        if ($hadTask -and -not $NoRecorder -and -not (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue) -and (Test-Path -LiteralPath (Join-Path $Root 'app\Record-IntuneApp.ps1'))) { Register-Recorder; Write-Log 'The background recorder was started again.' }
+    } catch { Write-Log "The old version could not be put back completely: $($_.Exception.Message)" }
     exit 1
 }
