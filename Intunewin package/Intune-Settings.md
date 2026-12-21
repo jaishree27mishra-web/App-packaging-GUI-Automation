@@ -1,4 +1,4 @@
-# Intune App Log Analyzer+AI 2.2.0 - settings for Intune
+# Intune App Log Analyzer+AI 2.3.0 - settings for Intune
 
 Upload `Install-IntuneAppWatch.intunewin`: Intune admin center > **Apps** > **Windows** > **Create** > **Windows app (Win32)**.
 
@@ -9,7 +9,7 @@ Upload `Install-IntuneAppWatch.intunewin`: Intune admin center > **Apps** > **Wi
 | Name | Intune App Log Analyzer+AI |
 | Description | Shows live which apps Intune installs on this device, and why an installation failed. It only reads, it changes nothing. |
 | Publisher | The name of your IT team. The Company Portal shows it |
-| App version | 2.2.0 |
+| App version | 2.3.0 |
 
 ## Program
 
@@ -24,7 +24,7 @@ Upload `Install-IntuneAppWatch.intunewin`: Intune admin center > **Apps** > **Wi
 
 ### Who can read the records
 
-The background recorder notes file names and registry keys that an installation changed, also of other users of the VM. Without an option, **every user who can sign in to the VM** can read these records. To allow only the engineers (and administrators), add the name or the SID of their group to the install command:
+The background recorder notes file names and registry keys that an installation changed, also of other users of the VM. Without an option, **only administrators** can read these records. To let the engineers read them without administrator rights, add the name or the SID of their group to the install command (`BUILTIN\Users` for every user who can sign in):
 
 `powershell.exe -NoProfile -ExecutionPolicy Bypass -File Install-IntuneAppWatch.ps1 -ReadGroup "DOMAIN\Group name"`
 
@@ -65,7 +65,7 @@ Use one of these two ways.
 | Value name / File | `DisplayVersion` | `Watch-IntuneApp.ps1` |
 | Detection method | Version comparison | File or folder exists |
 | Operator | Greater than or equal to | - |
-| Value | `2.2.0` | - |
+| Value | `2.3.0` | - |
 | Associated with a 32-bit app on 64-bit clients | **No** | **No** |
 
 ## Assignment
