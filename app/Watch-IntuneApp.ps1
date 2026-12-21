@@ -81,7 +81,7 @@ param(
 
 # The scripts are in the folder app. Database, Reports, Changes and Logs stay in the tool folder above it.
 $script:ToolRoot = Split-Path $PSScriptRoot -Parent
-foreach ($part in 'Knowledge', 'LogEngine', 'ConfigMgr', 'Device', 'ToolLog', 'Installer', 'Web', 'Ai', 'LocalAi', 'Copilot', 'Database', 'Report', 'Files', 'Changes', 'Background', 'Package', 'Checked', 'Suspect', 'Live', 'Windows', 'Notice', 'Feedback', 'Bundle', 'Solution', 'Audit', 'Window') { . (Join-Path $PSScriptRoot "lib\$part.ps1") }
+foreach ($part in 'Knowledge', 'LogEngine', 'ConfigMgr', 'Device', 'ToolLog', 'Installer', 'Web', 'Ai', 'LocalAi', 'Copilot', 'Database', 'Report', 'Files', 'Changes', 'Background', 'Package', 'Checked', 'Suspect', 'Live', 'Windows', 'Notice', 'Feedback', 'Bundle', 'Solution', 'Audit', 'LogMap', 'Window') { . (Join-Path $PSScriptRoot "lib\$part.ps1") }
 
 $script:DefaultLogPath = Join-Path $env:ProgramData 'Microsoft\IntuneManagementExtension\Logs'
 if ($EvidencePath) { $script:EvidencePath = $EvidencePath }
@@ -208,7 +208,7 @@ function Invoke-AiKey {
     Write-Host $(if ($local) { '  Asking the local AI. An answer can take a few minutes...' } else { '  Asking Copilot...' }) -ForegroundColor DarkGray
     $Analysis.Ai = Add-AiFileNote $(if ($local) { Invoke-AiFallback $Analysis $AiEndpoint $AiModel $words } else { Invoke-CopilotAnswer $Analysis $words $CopilotPath })
     Write-AiText $Analysis.Ai $Analysis
-    if ($ReportFile -and $Analysis.Ai.Used) { try { [void](New-HtmlReport $Analysis $ReportFile); Write-Host "  Added to the report: $ReportFile" -ForegroundColor Green } catch { Write-Host '  The report could not be updated.' -ForegroundColor Yellow } }
+    if ($ReportFile -and $Analysis.Ai.Used) { try { [void](New-HtmlReport $Analysis $ReportFile); [void](Set-TestReportHash $Analysis $ReportFile); Write-Host "  Added to the report: $ReportFile" -ForegroundColor Green } catch { Write-Host '  The report could not be updated.' -ForegroundColor Yellow } }
 }
 
 function Invoke-Analysis {
@@ -266,7 +266,7 @@ function Invoke-Analysis {
         if ($v.Stage -eq 'Dependency' -or $blocked -or ($newer -and $v.Status -ne 'SUCCESS')) {
             $v.Status = 'FAILED'; $v.Final = $true; $v.Stage = 'Dependency'; $v.Code = $cv.Code
             $v.Headline = "The dependency $($r.Name) failed: $($cv.Headline)"
-            $v.Why.Insert(0, "Dependency $($r.Name) failed$(if ($cv.From) { " at $($cv.From.ToString('yyyy-MM-dd HH:mm'))" })$(if ($cv.Code) { " with $($cv.Code.Display)" }). Intune does not install this app before its dependency works.")
+            $v.Why.Insert(0, "Dependency $($r.Name) failed$(if ($cv.From) { " at $($cv.From.ToString('yyyy-MM-dd HH:mm', [Globalization.CultureInfo]::InvariantCulture))" })$(if ($cv.Code) { " with $($cv.Code.Display)" }). Intune does not install this app before its dependency works.")
             $v.Fix.Insert(0, "Fix $($r.Name) first. Open it in this tool to see its own logs and steps.")
             break
         }
@@ -518,7 +518,7 @@ function Save-AppReport {
     if (-not (Test-Path -LiteralPath $Folder)) { [void](New-Item -ItemType Directory -Path $Folder -Force) }
     $safe = ($Analysis.State.Name -replace '[^\w\.\-]+', '_').Trim('_'); $safe = $safe.Substring(0, [math]::Min(60, $safe.Length))
     if ($Analysis.Changes) { try { $Analysis.ChangeLink = Split-Path (Save-ChangeReport $Analysis.Changes $Folder) -Leaf } catch { Write-Verbose $_.Exception.Message } }
-    $file = New-HtmlReport $Analysis (Join-Path $Folder "$safe`_$((Get-Date).ToString('yyyyMMdd-HHmmss')).html")
+    $file = New-HtmlReport $Analysis (Join-Path $Folder "$safe`_$((Get-Date).ToString('yyyyMMdd-HHmmss', [Globalization.CultureInfo]::InvariantCulture)).html")
     [void](Set-TestReportHash $Analysis $file)
     return $file
 }
@@ -559,7 +559,7 @@ function Start-Watch {
     Write-Host ''; Write-Host "  App:        $($state.Name)" -ForegroundColor White
     Write-Host "  App ID:     $($state.Id)" -ForegroundColor DarkGray
     Write-Host "  Assignment: $(Get-IntentText $state.Policy)" -ForegroundColor DarkGray
-    if ($session.LastCheckin) { Write-Host "  Last app check-in of Intune: $($session.LastCheckin.ToString('yyyy-MM-dd HH:mm:ss'))" -ForegroundColor DarkGray }
+    if ($session.LastCheckin) { Write-Host "  Last app check-in of Intune: $($session.LastCheckin.ToString('yyyy-MM-dd HH:mm:ss', [Globalization.CultureInfo]::InvariantCulture))" -ForegroundColor DarkGray }
     Write-Host ''; Write-Story $state 15
     $done = ''; $pending = ''; $first = $true; $lastResult = $null; $lastFile = ''; $noted = $false
     while ($true) {
@@ -601,7 +601,7 @@ function Start-Watch {
                 $n = Read-Host '  Note on this test run (one line, Enter = none)'; $all = @(Get-TestNoteCheck)
                 $pick = Read-Host "  Tick: $((0..($all.Count - 1) | ForEach-Object { "$($_ + 1) $($all[$_])" }) -join ', ') (for example 1,3)"
                 $ticks = @($pick -split '[,\s]+' | Where-Object { $_ -match '^\d+$' -and [int]$_ -ge 1 -and [int]$_ -le $all.Count } | ForEach-Object { $all[[int]$_ - 1] })
-                $key = "$($lastResult.State.Id)|$($lastResult.Verdict.From.ToString('yyyy-MM-dd HH:mm:ss'))"
+                $key = "$($lastResult.State.Id)|$($lastResult.Verdict.From.ToString('yyyy-MM-dd HH:mm:ss', [Globalization.CultureInfo]::InvariantCulture))"
                 if (Set-TestNote $key $n -Checks $ticks) { Write-Host '  Saved with the test run.' -ForegroundColor Green } else { Write-Host '  Not saved.' -ForegroundColor Yellow }
             }
         }
@@ -613,7 +613,7 @@ function Start-Watch {
                 $noted = $true; Write-ChangeSummary $rec; $lastResult.Changes = $rec
                 # Now it is known if the suspected file was installed, is missing or was removed again.
                 if ($lastResult.Verdict.Status -eq 'FAILED') { $lastResult.Suspect = Get-Suspect $lastResult; if ($lastResult.Suspect -and $lastResult.Suspect.Named) { Write-Suspect $lastResult.Suspect } }
-                try { $lastResult.ChangeLink = Split-Path (Save-ChangeReport $rec $ReportPath) -Leaf; if ($lastFile) { [void](New-HtmlReport $lastResult $lastFile); Write-Host "  Added to the report: $lastFile" -ForegroundColor Green } } catch { Write-Verbose $_.Exception.Message }
+                try { $lastResult.ChangeLink = Split-Path (Save-ChangeReport $rec $ReportPath) -Leaf; if ($lastFile) { [void](New-HtmlReport $lastResult $lastFile); [void](Set-TestReportHash $lastResult $lastFile); Write-Host "  Added to the report: $lastFile" -ForegroundColor Green } } catch { Write-Verbose $_.Exception.Message }
                 Write-Host "  $back  [L] report with all changes  [Q] quit" -ForegroundColor DarkGray
             }
         }
