@@ -9,14 +9,14 @@ It only reads. It never changes Intune, logs or the app.
 
 The folder, the files and the scheduled task keep the old short name `IntuneAppWatch`, so an update of an installed version works.
 
-**Jump to:** [Quick start](#quick-start) | [Deploy with Intune](#deploy-with-intune) | [Window](#the-window) | [Console](#the-console-version) | [Changes](#everything-an-app-changes) | [Logs & solution](#logs--solution) | [Package check](#package-check) | [Settings](#settings) | [AI settings](#ai-settings-optional) | [Options](#options)
+**Jump to:** [Quick start](#quick-start) | [Deploy with Intune](#deploy-with-intune) | [Window](#the-window) | [Console](#the-console-version) | [Changes](#everything-an-app-changes) | [Logs & solution](#logs--solution) | [Log map](#log-map) | [Package check](#package-check) | [Settings](#settings) | [AI settings](#ai-settings-optional) | [Options](#options)
 
 ## Quick start
 
 At the top of the folder are only the start and setup files. The scripts are in `app`. Your data stays at the top: `Database`, `Reports`, `Changes` and `Logs`.
 
 1. Copy this folder to a local drive of the test VM, for example `C:\Tools\IntuneAppWatch`.
-   From GitHub: download `Intune-App-Log-Analyzer-AI-2.2.0.zip` from [Releases](../../releases). Right-click the ZIP, open **Properties**, select **Unblock**, then extract it.
+   From GitHub: download `Intune-App-Log-Analyzer-AI-2.3.0.zip` from [Releases](../../releases). Right-click the ZIP, open **Properties**, select **Unblock**, then extract it.
 2. Double-click `Setup-IntuneAppWatch.cmd`. You do not need administrator rights. See [Setup and execution policy](#setup-and-execution-policy).
 3. Double-click one of the start files below.
 4. Start an app in the Company Portal, or sync the device. The app appears in the list.
@@ -31,7 +31,7 @@ Installed by Intune, the tool has a [background recorder](#background-recorder):
 
 ## Deploy with Intune
 
-Open the folder [Intunewin package](Intunewin%20package), select `Install-IntuneAppWatch.intunewin` and click **Download raw file**. Or download `Intune-Package-2.2.0.zip` from [Releases](../../releases), it has the same files. Upload the `.intunewin` file in the Intune admin center: **Apps** > **Windows** > **Create** > **Windows app (Win32)**. Set the install behavior to **System**. `Intune-Settings.md` in the same folder explains every field.
+Open the folder [Intunewin package](Intunewin%20package), select `Install-IntuneAppWatch.intunewin` and click **Download raw file**. Or download `Intune-Package-2.3.0.zip` from [Releases](../../releases), it has the same files. Upload the `.intunewin` file in the Intune admin center: **Apps** > **Windows** > **Create** > **Windows app (Win32)**. Set the install behavior to **System**. `Intune-Settings.md` in the same folder explains every field.
 
 **Install command**
 
@@ -39,7 +39,7 @@ Open the folder [Intunewin package](Intunewin%20package), select `Install-Intune
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File Install-IntuneAppWatch.ps1
 ```
 
-With a group: only its members can read the records and pause the [recorder](#background-recorder). Without a group every user of the device can read the records, and only administrators can pause.
+With a group: only its members and administrators can read the records and pause the [recorder](#background-recorder). Without a group only administrators can read the records and pause. Up to version 2.2 every user of the device could read them; `-ReadGroup "BUILTIN\Users"` keeps that.
 
 ```text
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File Install-IntuneAppWatch.ps1 -ReadGroup "DOMAIN\Group name"
@@ -69,9 +69,9 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File Uninstall-IntuneAppWatch
 Choose **Use a custom detection script** and upload `Detect-IntuneAppWatch.ps1` from the folder `Intunewin package/Scripts`, or save this text as a `.ps1` file. Set **Run script as 32-bit process on 64-bit clients** to **No** and **Enforce script signature check** to **No**.
 
 ```powershell
-# Detection script for Intune: is Intune App Log Analyzer+AI 2.2.0 or newer installed?
+# Detection script for Intune: is Intune App Log Analyzer+AI 2.3.0 or newer installed?
 # Exit code 0 and a line of text = installed. Exit code 1 = not installed.
-$want = [version]'2.2.0'
+$want = [version]'2.3.0'
 $base = [Microsoft.Win32.RegistryKey]::OpenBaseKey('LocalMachine', 'Registry64')
 $key = $base.OpenSubKey('SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\IntuneAppWatch')
 if (-not $key) { exit 1 }
@@ -98,6 +98,7 @@ When an app starts and no other app is open, the window opens it by itself.
 | Changes | Files, DLLs, registry keys, services and tasks of this installation, and what to check before production. See [Everything an app changes](#everything-an-app-changes) |
 | Commands | Install, uninstall and repair command, detection rules and cleanup, each with a score in small print. See [Commands](#commands) |
 | Logs & solution | The cause, the steps with a source for each step, the logs read, the decisive log lines, the articles and the AI opinion. See [Logs & solution](#logs--solution) |
+| Log map | A picture of every log that was read. Click a log to see its lines and copy them. The log with the error is red. See [Log map](#log-map) |
 | Download logs | Saves all logs and information about this app in a new folder on the desktop and opens it. See [Download logs](#download-logs) |
 | Ask AI | For a failed app. **Settings** > **AI settings** sets up the local AI or Copilot |
 
@@ -135,7 +136,7 @@ The button works for every app, also while it is still installing. The folder is
 | `Installed programs.csv` | All installed programs with version |
 | `..._changes.html` and `.csv` | Everything the installation changed, if the tool recorded it |
 
-- Start the tool as administrator to get everything.
+- Start the tool as administrator to get everything. When the window runs as another administrator account than the signed-in user, the folder goes to `C:\Program Files\IntuneAppWatch\Downloaded logs` instead of that user's desktop, because only administrators can change it there.
 - Another folder instead of the desktop: `-LogFolder D:\Logs`.
 - The files contain names of computers, users and apps, and install commands. Read them before you give them to others.
 
@@ -213,7 +214,7 @@ The Intune package installs a scheduled task, "Intune App Watch recorder". It ru
 - It only reads the device. It runs no installation, no detection script, no web search and no AI, and it sends nothing.
 - It writes only to the tool folder: `Changes\<computer name>`, `Recorder` and `Logs`. Only administrators can change these files.
 - Passwords and keys are hidden by their name. Records older than 90 days are deleted, and only the newest 10 of every app are kept.
-- A record can contain file names of other users of the device. The install option `-ReadGroup` limits who can read it.
+- A record can contain file names of other users of the device. Only administrators can read the records, unless the install option `-ReadGroup` names a group. Values in the registry of a user, and secrets in variables and autostart commands, are not written down: the record only says that they changed.
 - If it stops, Windows starts it again within 15 minutes. Until then the window records by itself while it is open.
 - **Settings > Self-check** shows if it works.
 - The copy of the tool that you start from a folder has no recorder.
@@ -275,7 +276,18 @@ The analysis then shows it. `L` creates a report with a filter and an Excel list
 | Check before production | For example an updater of its own, DLLs written after the installer returned, files in one user profile only, replaced system files, open ports, a needed restart |
 | After an uninstallation | What the app left behind. For this the tool must have recorded the installation before |
 
-**Test a setup before you build the package:** type `T` (window: **Settings** > **Analyze app before packaging**). Enter a name, wait for READY, start your setup, and press Enter when it has finished.
+**Test a setup before you build the package:** type `T` (window: **Settings** > **Analyze app before packaging**). Enter a name, then choose how the setup starts:
+
+| Choice | What happens |
+| --- | --- |
+| 1 (Enter) | You start the setup yourself. Wait for READY, start it, and press Enter when it has finished |
+| 2 | The tool starts your command as SYSTEM, the way Intune does: in the package folder, without a window, in a 32-bit process on 64-bit Windows, with the time limit you give. Enter the package folder (the `-c` folder of IntuneWinAppUtil), the command exactly as for Intune, and if it is the install or the uninstall command. Needs administrator rights |
+
+- The command runs through `cmd.exe /c`, so `%VARIABLES%` are expanded and `& | < >` outside quotes work as in cmd. Intune does not expand variables in the uninstall command: put such a command in a script of the package.
+- With choice 2 the tool first checks the command like the package check does (quotes, Sysnative, variables in the uninstall command), then shows the exit code and what Intune does with it under the default return codes. Esc stops the run.
+- Like Intune with IMECache, the tool first copies the package folder to `C:\Program Files\IntuneAppWatch\Run`, a folder only SYSTEM and administrators can change, and runs it there. A share or a mapped drive works too. A one-time scheduled task for SYSTEM runs the command, and the task and the copy are deleted afterwards. The background recorder never runs commands.
+- After both choices the recommended detection rule is tested on this device at once, as Intune tests it after the installer: after an installation it must find the app, after an uninstallation the rule of the last recorded installation must not find it any more. The result is in **For your package** and in the report.
+
 Do the same with the uninstallation and the same name. You then see what stays on the device.
 
 Good to know:
@@ -370,6 +382,24 @@ The tab right of **Commands**. It works without internet and without AI. For a f
 - The type comes from the installer log, else from the install command. Each type has its log places, exit codes and silent switches, with the source.
 - Detection scripts are summed up in plain words. The result comes from what Intune logged. The script is never run.
 - Without an error code, the article search uses the words of the error line and the installer type. Names of the device, the user and the company, paths and IDs are removed. The app name is sent only with `-IncludeAppName`.
+
+### Log map
+
+The last tab. The app is in the middle, and every log that was read is linked to it: Intune logs, installer logs and event logs.
+
+| Colour | Meaning |
+| --- | --- |
+| Red | The first real error is in this log. It is open when you come to the tab |
+| Yellow | The log has errors, but not the first one of this app |
+| Green | The log has lines about this app and no errors |
+| Grey | The log was read and has nothing about this app |
+
+- **Click a log** to see its lines, with time and line number. The error line is marked.
+- **Copy lines** copies all lines shown. To copy a part, select it and press Ctrl+C. Passwords are masked.
+- **Open the log file** opens the full log in Notepad.
+- **Share the map** saves one HTML file in the folder `Reports` and opens it. Send it to any packager: a click on a log works there too, without this tool. Add `#log1` to its address to open one log directly. The file has names of computers and users, so read it before you send it.
+- The same map is in the report and in **Download logs**.
+- A log shows at most 300 lines: the ones around the error, all errors that fit, then the newest. The tab says how many were left out. Up to 14 logs are in the picture. The others are listed below it, and so are the logs that could not be read.
 
 ### Certainty rules
 
