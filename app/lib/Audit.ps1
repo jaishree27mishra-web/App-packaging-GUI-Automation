@@ -101,20 +101,22 @@ function Get-EscalationRisk {
     foreach ($s in @($new | Where-Object { $_.Kind -eq 'Service' })) {
         $img = if ("$($s.Detail)" -match '(?i)("[^"]+\.exe"|[A-Za-z]:\\[^,"]*?\.exe)') { $Matches[1] } else { '' }
         if ($img -and $img -notmatch '^"' -and $img -match '\s') { New-CheckItem 'Privilege escalation' 'Finding' 'Medium' "The service $($s.Path) has a path with spaces but no quotes." -Evidence $img -Fix 'Put the ImagePath of the service in quotes.' }
-        $w = @(Get-UserWritable (Split-Path $img.Trim('"') -Parent))
+        # A service without an .exe path (svchost groups, drivers, .com) has no folder to check. One unreadable folder must not hide the other findings.
+        if (-not $img) { continue }
+        $w = @(try { Get-UserWritable (Split-Path $img.Trim('"') -Parent) } catch { Write-Verbose $_.Exception.Message })
         if ($w.Count) { New-CheckItem 'Privilege escalation' 'Finding' 'High' "$($w -join ', ') can write to the folder of the service $($s.Path). A user could replace the program and run code as the service account." -Evidence $img -Fix 'Install into Program Files, or remove write rights of users from this folder.' }
     }
     foreach ($t in @($new | Where-Object { $_.Kind -eq 'Scheduled task' })) {
         $f = Join-Path $TaskRoot "$($t.Path)".TrimStart('\'); $x = $null
         try { [xml]$x = [IO.File]::ReadAllText($f) } catch { New-CheckItem 'Privilege escalation' 'Not checked' -Text "The task $($t.Path) could not be read: $($_.Exception.Message)"; continue }
         $pr = $x.Task.Principals.Principal; $who = "$($pr.UserId)$($pr.GroupId)"; $lvl = "$($pr.RunLevel)"; $cmd = [Environment]::ExpandEnvironmentVariables("$($x.Task.Actions.Exec.Command)".Trim('"'))
-        $w = if ($cmd) { @(Get-UserWritable (Split-Path $cmd -Parent)) } else { @() }
+        $w = if ($cmd) { @(try { Get-UserWritable (Split-Path $cmd -Parent) } catch { Write-Verbose $_.Exception.Message }) } else { @() }
         $high = $who -match '(?i)S-1-5-18|SYSTEM|S-1-5-32-544' -or $lvl -eq 'HighestAvailable'
         if ($w.Count -and $high) { New-CheckItem 'Privilege escalation' 'Finding' 'High' "The task $($t.Path) runs as $who$(if ($lvl) { " ($lvl)" }), and $($w -join ', ') can write to the folder of its program." -Evidence "Action: $cmd" -Fix 'Move the program to Program Files, or remove write rights of users.' }
         else { New-CheckItem 'Scheduled task' 'Passed' -Text "The task $($t.Path) runs as $(if ($who) { $who } else { 'the signed-in user' })$(if ($lvl) { " ($lvl)" })." -Evidence "Action: $cmd" }
     }
     foreach ($p in @($new | Where-Object { $_.Kind -eq 'PATH' -and $_.Path -match '^Machine: (.+)$' })) {
-        $dir = [Environment]::ExpandEnvironmentVariables($Matches[1]); $w = @(Get-UserWritable $dir)
+        $dir = [Environment]::ExpandEnvironmentVariables($Matches[1]); $w = @(try { Get-UserWritable $dir } catch { Write-Verbose $_.Exception.Message })
         if ($w.Count) { New-CheckItem 'Privilege escalation' 'Finding' 'High' "The installation added $dir to the PATH of the system, and $($w -join ', ') can write there. A user could place a DLL that programs of SYSTEM load." -Evidence $p.Path -Fix 'Remove write rights of users from this folder, or do not add it to the PATH.' }
     }
 }
@@ -127,7 +129,7 @@ function Get-LifeRun {
     $own = @($all | Where-Object { $rev -and "$($_.AttemptKey)" -like "$($st.Id)|*" -and "$($_.Revision)" -eq $rev })
     $runs = @($own | ForEach-Object { [pscustomobject]@{ Started = "$($_.Started)"; Action = "$($_.Action)"; Result = $_.Result; Computer = $_.Computer; Items = @(ConvertFrom-JsonList "$($_.CheckTable)") } })
     if ($v.Tested -and $v.From -and $v.Status -in 'SUCCESS', 'FAILED' -and ($null -eq $Revision -or "$Revision" -eq $rev)) {
-        $now = $v.From.ToString('yyyy-MM-dd HH:mm:ss')
+        $now = $v.From.ToString('yyyy-MM-dd HH:mm:ss', [Globalization.CultureInfo]::InvariantCulture)
         $runs = @($runs | Where-Object { $_.Started -ne $now }) + [pscustomobject]@{ Started = $now; Action = $(if ($Uninstall) { 'Uninstall' } else { 'Install' }); Result = $v.Status; Computer = $env:COMPUTERNAME; Items = @() }
     }
     [pscustomobject]@{ Runs = @($runs | Sort-Object Started); Other = $all.Count - $own.Count }
@@ -470,8 +472,8 @@ function Export-DeviceOverview {
     # HTML and CSV of the overview. Returns the HTML file.
     param($Overview, [string]$Folder)
     if (-not (Test-Path -LiteralPath $Folder)) { [void](New-Item -ItemType Directory -Path $Folder -Force) }
-    $o = $Overview; $stamp = (Get-Date).ToString('yyyyMMdd-HHmmss'); $base = Join-Path $Folder "Device overview $stamp"
-    $o.Items | Sort-Object @{ e = { [array]::IndexOf(@('Failed', 'Waiting', 'Unclear', 'Works', 'Not for this device'), $_.Bucket) } }, Name | Select-Object Name, Kind, Bucket, Status, Reason, @{ n = 'Time'; e = { if ($_.Time) { $_.Time.ToString('yyyy-MM-dd HH:mm:ss') } } } | Export-Csv -LiteralPath "$base.csv" -NoTypeInformation -Encoding UTF8
+    $o = $Overview; $stamp = (Get-Date).ToString('yyyyMMdd-HHmmss', [Globalization.CultureInfo]::InvariantCulture); $base = Join-Path $Folder "Device overview $stamp"
+    $o.Items | Sort-Object @{ e = { [array]::IndexOf(@('Failed', 'Waiting', 'Unclear', 'Works', 'Not for this device'), $_.Bucket) } }, Name | Select-Object Name, Kind, Bucket, Status, Reason, @{ n = 'Time'; e = { if ($_.Time) { $_.Time.ToString('yyyy-MM-dd HH:mm:ss', [Globalization.CultureInfo]::InvariantCulture) } } } | ForEach-Object { $cell = [ordered]@{}; foreach ($q in $_.PSObject.Properties) { $cell[$q.Name] = Protect-CsvCell $q.Value }; [pscustomobject]$cell } | Export-Csv -LiteralPath "$base.csv" -NoTypeInformation -Encoding UTF8
     $h = New-Object System.Text.StringBuilder; $e = { param($x) Protect-Html "$x" }
     [void]$h.AppendLine((Get-ReportHead 'Device overview'))
     [void]$h.AppendLine("<h1>Device overview</h1><p class=`"dim`">$(if ($script:SourceInfo) { 'Copied logs of ' })$(& $e (Get-DeviceLabel)). $(& $e $o.When). $(Format-Count $o.Total 'app').</p><section><h2>Counts</h2><table><tr>$(($o.Counts.Keys | ForEach-Object { "<th>$(& $e $_)</th>" }) -join '')</tr><tr>$(($o.Counts.Keys | ForEach-Object { '<td class="n">' + $o.Counts[$_] + '</td>' }) -join '')</tr></table></section>")
@@ -514,7 +516,7 @@ function Set-TestReportHash {
     # The SHA-256 of the saved report goes into the test run, so the approver can prove the report was not changed.
     param($Analysis, [string]$File)
     if (-not $script:DbPath -or -not $File -or -not (Test-Path -LiteralPath $File) -or -not $Analysis.Verdict.From) { return $false }
-    $hash = (Get-FileHash -LiteralPath $File -Algorithm SHA256).Hash; $key = "$($Analysis.State.Id)|$($Analysis.Verdict.From.ToString('yyyy-MM-dd HH:mm:ss'))"
+    $hash = (Get-FileHash -LiteralPath $File -Algorithm SHA256).Hash; $key = "$($Analysis.State.Id)|$($Analysis.Verdict.From.ToString('yyyy-MM-dd HH:mm:ss', [Globalization.CultureInfo]::InvariantCulture))"
     try { Invoke-Db { param($sql) & $sql 'UPDATE TestRun SET ReportHash = ? WHERE AttemptKey = ?' $hash $key } | Out-Null; return $true } catch { Write-ToolError 'Report hash' $_; return $false }
 }
 
@@ -524,7 +526,7 @@ function Save-TestEvidence {
     if (-not (Test-Path -LiteralPath $script:EvidencePath)) { [void](New-Item -ItemType Directory -Path $script:EvidencePath -Force) }
     $o = [ordered]@{ AttemptKey = $Row[0]; AppKey = $Row[1]; Name = $Row[2]; Version = $Row[3]; Started = $Row[4]; Computer = $Row[5]; Result = $Row[6]; ExitCode = $Row[7]; Minutes = $Row[8]; Findings = $Row[9]; Stage = $Row[10]; Headline = $Row[11]; Note = '' }
     foreach ($k in $Fact.Keys) { $o[$k] = "$($Fact[$k])" }
-    $f = Join-Path $script:EvidencePath "$(Get-SafeName $Row[2])_$(Get-SafeName $Row[5])_$(([datetime]$Row[4]).ToString('yyyyMMdd-HHmmss')).json"
+    $f = Join-Path $script:EvidencePath "$(Get-SafeName $Row[2])_$(Get-SafeName $Row[5])_$(([datetime]$Row[4]).ToString('yyyyMMdd-HHmmss', [Globalization.CultureInfo]::InvariantCulture)).json"
     [IO.File]::WriteAllText($f, (ConvertTo-Json -InputObject $o -Depth 3), (New-Object Text.UTF8Encoding $false))
 }
 
@@ -580,10 +582,10 @@ function Export-TestRecord {
     # A page for the approval: every test run, and lines for the names and signatures.
     param([object[]]$Rows, [string]$Folder, [string]$App = '')
     if (-not (Test-Path -LiteralPath $Folder)) { [void](New-Item -ItemType Directory -Path $Folder -Force) }
-    $stamp = (Get-Date).ToString('yyyyMMdd-HHmmss'); $file = Join-Path $Folder "Test record $(if ($App) { "$(Get-SafeName $App) " })$stamp.html"
+    $stamp = (Get-Date).ToString('yyyyMMdd-HHmmss', [Globalization.CultureInfo]::InvariantCulture); $file = Join-Path $Folder "Test record $(if ($App) { "$(Get-SafeName $App) " })$stamp.html"
     $h = New-Object System.Text.StringBuilder; $e = { param($x) Protect-Html "$x" }
     [void]$h.AppendLine((Get-ReportHead 'Test record'))
-    [void]$h.AppendLine("<h1>Test record$(if ($App) { ": $(& $e $App)" })</h1><p class=`"dim`">Created $(& $e (Get-Date).ToString('yyyy-MM-dd HH:mm')). Results as Intune logged them on the test devices.</p>")
+    [void]$h.AppendLine("<h1>Test record$(if ($App) { ": $(& $e $App)" })</h1><p class=`"dim`">Created $(& $e (Get-Date).ToString('yyyy-MM-dd HH:mm', [Globalization.CultureInfo]::InvariantCulture)). Results as Intune logged them on the test devices.</p>")
     [void]$h.AppendLine('<section><div class="scroll"><table><tr><th>App</th><th>Version</th><th>Date</th><th>Computer</th><th>Result</th><th>Exit code</th><th>Minutes</th><th>Findings</th><th>Note</th></tr>')
     foreach ($r in $Rows) { [void]$h.AppendLine("<tr><td>$(& $e $r.Name)</td><td>$(& $e $r.Version)</td><td class=`"n`">$(& $e $r.Started)</td><td>$(& $e $r.Computer)</td><td class=`"n $(if ($r.Result -eq 'SUCCESS') { 't-Good' } else { 't-Bad' })`">$(& $e $r.Result)</td><td class=`"n`">$(& $e $r.ExitCode)</td><td class=`"n`">$(& $e $r.Minutes)</td><td>$(& $e $r.Findings)$(if ($r.Headline -and $r.Result -ne 'SUCCESS') { '<br>' + (& $e $r.Headline) })</td><td>$(& $e $r.Note)$(if ("$($r.Checks)") { '<br>Checked: ' + (& $e $r.Checks) })</td></tr>") }
     if (-not @($Rows).Count) { [void]$h.AppendLine('<tr><td colspan="9" class="dim">No test run saved yet.</td></tr>') }
@@ -609,8 +611,9 @@ function Export-TestRecord {
     $cols = @('Name', 'Version', 'Started', 'Computer', 'Result', 'ExitCode', 'Minutes', 'Stage', 'Headline', 'Findings', 'Note', 'Checks', 'Origin') + @($script:TestRunFacts | Where-Object { $_ -ne 'CheckTable' })
     $flat = @($Rows | ForEach-Object { $r = $_; $o = [ordered]@{}; foreach ($c in $cols) { $o[$c] = $(if ($r.PSObject.Properties[$c]) { "$($r.$c)" } else { '' }) }; [pscustomobject]$o })
     $csv = [IO.Path]::ChangeExtension($file, 'csv'); $json = [IO.Path]::ChangeExtension($file, 'json')
-    if ($flat.Count) { $flat | Export-Csv -LiteralPath $csv -NoTypeInformation -Encoding UTF8 } else { [IO.File]::WriteAllText($csv, (($cols | ForEach-Object { "`"$_`"" }) -join ',')) }
-    $doc = [ordered]@{ Tool = "$script:ToolName $script:ToolVersion"; Created = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss'); App = $App; HtmlFile = (Split-Path $file -Leaf); HtmlSha256 = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash; Runs = $flat }
+    # Only the CSV gets the formula guard. The JSON keeps the values as they are, for example a negative exit code.
+    if ($flat.Count) { $flat | ForEach-Object { $cell = [ordered]@{}; foreach ($q in $_.PSObject.Properties) { $cell[$q.Name] = Protect-CsvCell $q.Value }; [pscustomobject]$cell } | Export-Csv -LiteralPath $csv -NoTypeInformation -Encoding UTF8 } else { [IO.File]::WriteAllText($csv, (($cols | ForEach-Object { "`"$_`"" }) -join ',')) }
+    $doc = [ordered]@{ Tool = "$script:ToolName $script:ToolVersion"; Created = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss', [Globalization.CultureInfo]::InvariantCulture); App = $App; HtmlFile = (Split-Path $file -Leaf); HtmlSha256 = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash; Runs = $flat }
     [IO.File]::WriteAllText($json, (ConvertTo-Json -InputObject $doc -Depth 4), (New-Object Text.UTF8Encoding $false))
     return $file
 }
@@ -767,7 +770,7 @@ function Save-CommandFolder {
     $log = try { Get-PsadtLogText $an } catch { $null }
     if ($log -and $log.Text) { & $put "PSADT log of this run - $(Get-SafeName $log.Name)$(if ($log.Name -notmatch '\.log$') { '.log' })" (Hide-Secret $log.Text) }
     elseif ("$($p.InstallCommandLine)" -match '(?i)deploy-application|invoke-appdeploytoolkit') { $miss.Add('PSADT log of this run: not found on this device.') }
-    $read = @("$script:ToolName", "App: $($an.State.Name)", "Saved: $((Get-Date).ToString('yyyy-MM-dd HH:mm'))", '', 'In this folder:') + @($have | ForEach-Object { "- $_" }) + @(if ($miss.Count) { ''; 'Not in this folder:'; $miss | ForEach-Object { "- $_" } }) + @('', 'Passwords and keys are masked. Read the files before you give them to others: they can contain names of computers, users and paths.')
+    $read = @("$script:ToolName", "App: $($an.State.Name)", "Saved: $((Get-Date).ToString('yyyy-MM-dd HH:mm', [Globalization.CultureInfo]::InvariantCulture))", '', 'In this folder:') + @($have | ForEach-Object { "- $_" }) + @(if ($miss.Count) { ''; 'Not in this folder:'; $miss | ForEach-Object { "- $_" } }) + @('', 'Passwords and keys are masked. Read the files before you give them to others: they can contain names of computers, users and paths.')
     [IO.File]::WriteAllText((Join-Path $dir 'Read me.txt'), ($read -join "`r`n") + "`r`n", $utf)
     [pscustomobject]@{ Path = $dir; Have = @($have); Missing = @($miss) }
 }
@@ -859,14 +862,17 @@ function New-CommandAiPrompt {
 
 function ConvertFrom-CommandAiAnswer {
     # Scores and suggestions from the AI. Unsafe advice is removed and named.
-    param([string]$Answer)
+    # With the prompt: only references that the prompt holds count, and links, which the prompt never gives, are removed. An article excerpt could carry them.
+    param([string]$Answer, [string]$Prompt)
+    $ids = @(if ($Prompt) { [regex]::Matches($Prompt, '(?m)^\[([EA]\d+)\]') | ForEach-Object { $_.Groups[1].Value } })
     $unsafe = '(?i)\b(disable|turn off|switch off|stop|uninstall|remove|bypass)\b.{0,40}\b(antivirus|defender|firewall|uac|user account control|applocker|app control|wdac|smartscreen|tamper protection|security software)\b|set-executionpolicy\s+(unrestricted|bypass)|\b(delete|clear)\b.{0,20}\b(event )?logs?\b'
     $r = [pscustomobject]@{ Scores = [ordered]@{}; Suggestions = [System.Collections.Generic.List[object]]::new(); Warnings = [System.Collections.Generic.List[string]]::new() }
     foreach ($l in ((Format-AiText $Answer) -split "`r?`n")) {
         $l = $l.Trim().TrimStart('*', '-', ' ').Replace('**', '')
         if ($l -match '^(?i)score\s+(install|uninstall|detection|repair)\s*[:=]\s*(\d{1,3})') { $r.Scores[(Get-Culture).TextInfo.ToTitleCase($Matches[1].ToLowerInvariant())] = [math]::Min(100, [int]$Matches[2]); continue }
         if ($l -match '^(?i)suggestion\s*\d*\s*[:\-]\s*(.+)$') {
-            $t = $Matches[1].Trim(); $refs = @([regex]::Matches($t, '\[([EA]\d+)\]') | ForEach-Object { $_.Groups[1].Value }); $t = ($t -replace '\[[EA]\d+\]\s*', '').Trim()
+            $t = $Matches[1].Trim(); $refs = @([regex]::Matches($t, '\[([EA]\d+)\]') | ForEach-Object { $_.Groups[1].Value } | Where-Object { -not $Prompt -or $ids -contains $_ }); $t = ($t -replace '\[[EA]\d+\]\s*', '').Trim()
+            if ($Prompt -and $t -match 'https?://') { $t = ($t -replace 'https?://[^\s\)\]>"''<]+', '[link removed]').Trim(); $r.Warnings.Add('A link in a suggestion of the AI was removed. The tool gives the AI no links, so it can be invented.') }
             if ($t -match $unsafe) { $r.Warnings.Add('A suggestion of the AI was removed, because it would weaken a security setting or remove evidence.'); continue }
             if ($t -and $r.Suggestions.Count -lt 5) { $r.Suggestions.Add([pscustomobject]@{ Text = $t; Refs = $refs }) }
         }
@@ -888,7 +894,7 @@ function Invoke-CommandAi {
     }
     if (-not $answer -and $Ai -ne 'Off') { $x = Invoke-LocalQuestion (Find-LocalAi $AiEndpoint $AiModel) $prompt; $answer = $x.Answer; $out.Engine = $x.Engine; $out.Model = $x.Model; if (-not $answer) { $out.Problem += $x.Problem } }
     if ($Ai -eq 'Off') { $out.Problem = 'The AI is switched off (-Ai Off).' }
-    if ($answer) { $p = ConvertFrom-CommandAiAnswer $answer; $out.Used = $true; $out.Scores = $p.Scores; $out.Suggestions = $p.Suggestions.ToArray(); $out.Warnings = $p.Warnings.ToArray() }
+    if ($answer) { $p = ConvertFrom-CommandAiAnswer $answer $prompt; $out.Used = $true; $out.Scores = $p.Scores; $out.Suggestions = $p.Suggestions.ToArray(); $out.Warnings = $p.Warnings.ToArray() }
     return $out
 }
 

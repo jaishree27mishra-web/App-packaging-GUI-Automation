@@ -30,9 +30,16 @@ function Hide-Secret {
     param([string]$Text)
     # Passwords, serial numbers and license keys in command lines. A value cut before its closing quote is masked up to the end of the line, never across lines.
     $Text = $Text -replace '(?i)((?:pass(?:word|wd|phrase)?|pwd|pw|serial(?:number|no|key)?|licen[sc]e(?:_?key)?|product_?key|pidkey|activation(?:code|key)?|token|secret|api_?key|psk|pre_?shared_?key)\w*\s*[=:]\s*)("[^"\r\n]*"?|''[^''\r\n]*''?|[^\s"'']+)', '$1<SECRET>'
-    $Text = $Text -replace '(?i)([/-](?:pass(?:word)?|pwd|serial|licen[sc]e(?:key)?|key|token|secret|psk|presharedkey)\s+)("[^"\r\n]*"?|''[^''\r\n]*''?|[^\s"''/-][^\s"'']*)', '$1<SECRET>'
+    $Text = $Text -replace '(?i)([/-](?:pass(?:word)?|pwd|pw|sn|serial|licen[sc]e(?:key)?|key|api_?key|\w*token|secret|psk|presharedkey)\s+)("[^"\r\n]*"?|''[^''\r\n]*''?|[^\s"''/-][^\s"'']*)', '$1<SECRET>'
     # Bare KEY=, LICKEY=, /key:value and -key:value.
     $Text = $Text -replace '(?i)(\b[A-Z_]*KEY\s*[=:]\s*)("[^"\r\n]*"?|''[^''\r\n]*''?|[^\s"'']+)', '$1<SECRET>'
+    # Secrets in package scripts that have no name in front: ConvertTo-SecureString 'x' -AsPlainText, a password of net use, a bearer token, /credential and -credential.
+    $Text = $Text -replace '(?i)(ConvertTo-SecureString\b[^\r\n|;]*?-String\s+)("[^"\r\n]*"?|''[^''\r\n]*''?|[^\s"''()]+)', '$1<SECRET>'
+    $Text = $Text -replace '(?i)(ConvertTo-SecureString\s+)(?!-)("[^"\r\n]*"?|''[^''\r\n]*''?|[^\s"''()]+)', '$1<SECRET>'
+    $Text = $Text -replace '(?i)(\bnet(?:\.exe)?\s+use\s+(?:[A-Z]:\s+)?\\\\\S+\s+)(?![/&|<>])("[^"\r\n]*"|[^\s&|<>]+)', '$1<SECRET>'
+    $Text = $Text -replace '(?i)(\bnet(?:\.exe)?\s+use\b[^\r\n&|]*?/user:\S+\s+)(?![/&|<>])("[^"\r\n]*"|[^\s&|<>]+)', '$1<SECRET>'
+    $Text = $Text -replace '(?i)(\bBearer\s+)[A-Za-z0-9\-_\.=+/]{8,}', '$1<SECRET>'
+    $Text = $Text -replace '(?i)([/-]cred(?:ential)?s?\s*[=:]\s*)("[^"\r\n]*"?|''[^''\r\n]*''?|[^\s"'']+)', '$1<SECRET>'
     return $Text
 }
 

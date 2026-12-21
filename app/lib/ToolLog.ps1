@@ -28,7 +28,7 @@ function Write-ToolError {
         $msg = if ($Problem -is [Management.Automation.ErrorRecord]) { "$($Problem.Exception.GetBaseException().Message) (line $($Problem.InvocationInfo.ScriptLineNumber) of $([IO.Path]::GetFileName($Problem.InvocationInfo.ScriptName)))" }
         elseif ($Problem -is [Exception]) { $Problem.GetBaseException().Message } else { "$Problem" }
         $words = if ($script:DbWords) { $script:DbWords } else { Get-RedactionList @() '' }
-        $line = "$((Get-Date).ToString('yyyy-MM-dd HH:mm:ss'))  $Where  $((Protect-Text ($msg -replace '\s+', ' ') $words -KeepId).Trim())"
+        $line = "$((Get-Date).ToString('yyyy-MM-dd HH:mm:ss', [Globalization.CultureInfo]::InvariantCulture))  $Where  $((Protect-Text ($msg -replace '\s+', ' ') $words -KeepId).Trim())"
         if ($line.Length -gt 1200) { $line = $line.Substring(0, 1200) + '...' }
         $f = Get-ToolLogFile -Create
         # Limited in size: the old part is kept once as .old.log.
@@ -71,10 +71,12 @@ function Get-SelfCheck {
     $bg = Get-BackgroundStatus
     if ($bg) {
         if ($bg.Paused) { & $add 'Recorder' 'Warn' "$(Get-PauseText $bg)" 'It starts again by itself. Or start it now: Settings > Start recorder again.' }
-        elseif ($bg.Active) { & $add 'Recorder' 'Ok' "The background recorder works since $($bg.Started.ToString('yyyy-MM-dd HH:mm')). You do not need administrator rights." }
-        else { & $add 'Recorder' 'Warn' "The background recorder does not work. Last sign: $($bg.Beat.ToString('yyyy-MM-dd HH:mm')), state: $($bg.State)." 'Restart the device. Then look at Logs\IntuneAppWatch-errors.log in the tool folder.' }
+        elseif ($bg.Active) { & $add 'Recorder' 'Ok' "The background recorder works since $($bg.Started.ToString('yyyy-MM-dd HH:mm', [Globalization.CultureInfo]::InvariantCulture)). $(if (-not (Test-Admin)) { ' Its records can be read by administrators and the group of the Intune package.' })" }
+        else { & $add 'Recorder' 'Warn' "The background recorder does not work. Last sign: $($bg.Beat.ToString('yyyy-MM-dd HH:mm', [Globalization.CultureInfo]::InvariantCulture)), state: $($bg.State)." 'Restart the device. Then look at Logs\IntuneAppWatch-errors.log in the tool folder.' }
     }
-    if (Test-Admin) { & $add 'Administrator' 'Ok' 'The tool runs as administrator.' } elseif ($bg -and $bg.Active) { & $add 'Administrator' 'Ok' 'Not administrator. The background recorder reads the protected parts.' } else { & $add 'Administrator' 'Warn' 'Not administrator. Some event logs and the Intune registry keys cannot be read.' 'Start-IntuneAppWatch.cmd starts the tool as administrator.' }
+    # Since version 2.3 only administrators read the records, unless the Intune package names a group.
+    $canRead = $false; try { $sh = Get-SharedChangeFolder; $canRead = (Test-Path -LiteralPath $sh) -and $null -ne @(Get-ChildItem -LiteralPath $sh -ErrorAction Stop) } catch { $canRead = $false }
+    if (Test-Admin) { & $add 'Administrator' 'Ok' 'The tool runs as administrator.' } elseif ($bg -and $bg.Active -and $canRead) { & $add 'Administrator' 'Ok' 'Not administrator. The background recorder reads the protected parts.' } elseif ($bg -and $bg.Active) { & $add 'Administrator' 'Warn' 'Not administrator, and you may not read the records of the background recorder.' 'Ask your IT to add you to the group of the tool (install option -ReadGroup), or start the tool as administrator.' } else { & $add 'Administrator' 'Warn' 'Not administrator. Some event logs and the Intune registry keys cannot be read.' 'Start-IntuneAppWatch.cmd starts the tool as administrator.' }
     # Event logs
     $bad = @(); $none = @(); $seen = @()
     foreach ($e in $script:EventSources) {

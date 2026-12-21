@@ -8,8 +8,15 @@ function Get-DesktopFolder {
             $shell = Get-CimInstance Win32_Process -Filter "Name='explorer.exe' AND SessionId=$((Get-Process -Id $PID).SessionId)" -ErrorAction Stop | Select-Object -First 1
             $sid = if ($shell) { (Invoke-CimMethod -InputObject $shell -MethodName GetOwnerSid -ErrorAction Stop).Sid }
             if ($sid -and $sid -ne [Security.Principal.WindowsIdentity]::GetCurrent().User.Value) {
-                $d = (Get-ItemProperty "Registry::HKEY_USERS\$sid\Software\Microsoft\Windows\CurrentVersion\Explorer\Shell Folders" -ErrorAction Stop).Desktop
-                if ($d -and (Test-Path -LiteralPath $d)) { return $d }
+                # The desktop of another user is that user's folder: they could swap the new folder for a link while the tool writes there as administrator.
+                # So the files go to a folder under Program Files that only administrators can change. Besides them, only the users it was made for can read it.
+                $d = Join-Path $env:ProgramFiles 'IntuneAppWatch\Downloaded logs'
+                if (-not (Test-Path -LiteralPath $d)) { [void](New-Item -ItemType Directory -Path $d -Force -ErrorAction Stop) }
+                $acl = Get-Acl -LiteralPath $d
+                if (-not $acl.AreAccessRulesProtected) { $acl = New-Object Security.AccessControl.DirectorySecurity; $acl.SetAccessRuleProtection($true, $false); foreach ($s in 'S-1-5-18', 'S-1-5-32-544') { $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule (New-Object Security.Principal.SecurityIdentifier $s), 'FullControl', 'ContainerInherit, ObjectInherit', 'None', 'Allow')) } }
+                $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule (New-Object Security.Principal.SecurityIdentifier $sid), 'ReadAndExecute', 'ContainerInherit, ObjectInherit', 'None', 'Allow'))
+                Set-Acl -LiteralPath $d -AclObject $acl
+                return $d
             }
         } catch { Write-Verbose 'The signed-in user is not known.' }
     }
@@ -22,7 +29,7 @@ function New-LogFolder {
     $safe = Get-SafeName $Name; if (-not $safe) { $safe = 'App' }; $safe = $safe.Substring(0, [math]::Min(60, $safe.Length)).TrimEnd('_', '.')
     foreach ($b in $(if ($Base) { $Base } else { Get-DesktopFolder }), (Get-WritableFolder 'Reports')) {
         if (-not $b) { continue }
-        $dir = Join-Path $b "$safe`_$Kind`_$((Get-Date).ToString('yyyyMMdd-HHmmss'))"
+        $dir = Join-Path $b "$safe`_$Kind`_$((Get-Date).ToString('yyyyMMdd-HHmmss', [Globalization.CultureInfo]::InvariantCulture))"
         try { return [IO.Directory]::CreateDirectory($dir).FullName } catch { Write-Verbose "No write access: $b" }
     }
     throw 'The folder cannot be created on the desktop.'
@@ -60,7 +67,7 @@ function Export-EventFile {
 function Export-TextList {
     # A list for Excel. Text that Excel would run as a formula gets a leading apostrophe.
     param($Rows, [string]$Path)
-    $Rows | ForEach-Object { $o = [ordered]@{}; foreach ($p in $_.PSObject.Properties) { $x = "$($p.Value)"; if ($p.Value -is [string] -and $x -match '^[=+\-@]') { $x = "'$x" }; $o[$p.Name] = $x }; [pscustomobject]$o } | Export-Csv -LiteralPath $Path -UseCulture -NoTypeInformation -Encoding UTF8
+    $Rows | ForEach-Object { $o = [ordered]@{}; foreach ($p in $_.PSObject.Properties) { $x = if ($p.Value -is [string]) { Protect-CsvCell $p.Value } else { "$($p.Value)" }; $o[$p.Name] = $x }; [pscustomobject]$o } | Export-Csv -LiteralPath $Path -UseCulture -NoTypeInformation -Encoding UTF8
 }
 
 #region collected package (Intune "Collect diagnostics" ZIP or a folder of Download logs)
@@ -148,7 +155,7 @@ function Get-PackageEvent {
             if (-not $block -and -not $audit -and [int]$e.Level -notin 1, 2, 3) { continue }
             $rel = [bool]($keys | Where-Object { $msg.IndexOf($_, [StringComparison]::OrdinalIgnoreCase) -ge 0 }) -or (Get-TokenScore $tokens $msg) -ge 0.5
             if ($block -or $audit) { $rel = Test-OwnBlock $msg $State }
-            [pscustomobject]@{ Time = $e.TimeCreated; Log = "$($f.BaseName) (from the collected package)"; Id = $e.Id; Level = "$($e.LevelDisplayName)"; Provider = "$($e.ProviderName)"; Data = @(); Message = $msg; Related = $rel; Block = $block; Audit = $audit }
+            [pscustomobject]@{ Time = $e.TimeCreated; Log = "$($f.BaseName) (from the collected package)"; Id = $e.Id; Level = "$($e.LevelDisplayName)"; LevelValue = [int]$e.Level; Provider = "$($e.ProviderName)"; Data = @(); Message = $msg; Related = $rel; Block = $block; Audit = $audit }
         }
     }
 }
@@ -241,7 +248,7 @@ function Save-LogFolder {
     if ($Session.Live) {
         try {
             & $add (Export-EventFile (Join-Path $dir 'Event logs') $days)
-            if ($Analysis -and $Analysis.Events.Count) { Export-TextList ($Analysis.Events | ForEach-Object { [pscustomobject][ordered]@{ Time = $_.Time.ToString('yyyy-MM-dd HH:mm:ss'); AboutThisApp = $(if ($_.Related) { 'yes' } else { '' }); Log = $_.Log; Id = $_.Id; Level = $_.Level; Message = $_.Message } }) (Join-Path $dir 'Event logs\Events around the installation.csv') }
+            if ($Analysis -and $Analysis.Events.Count) { Export-TextList ($Analysis.Events | ForEach-Object { [pscustomobject][ordered]@{ Time = $_.Time.ToString('yyyy-MM-dd HH:mm:ss', [Globalization.CultureInfo]::InvariantCulture); AboutThisApp = $(if ($_.Related) { 'yes' } else { '' }); Log = $_.Log; Id = $_.Id; Level = $_.Level; Message = $_.Message } }) (Join-Path $dir 'Event logs\Events around the installation.csv') }
         } catch { & $add "Event logs: $($_.Exception.GetBaseException().Message)" }
         try { Export-TextList (Get-UninstallEntry | Where-Object { $_.Name } | Sort-Object Name) (Join-Path $dir 'Installed programs.csv') } catch { & $add "Installed programs: $($_.Exception.GetBaseException().Message)" }
         if (-not $cm -and -not (Test-Admin)) { & $add 'Intune status of the app in the registry' }
@@ -254,7 +261,7 @@ function Save-LogFolder {
     $info = @("$script:ToolName $script:ToolVersion", '', "App:            $Name"
         "Installed by:   $(if ($Analysis) { Get-AppSource $Analysis.State.Policy } else { 'Intune (MSI line-of-business app)' })"
         if ($v) { "Result:         $($v.Status) - $($v.Headline)"; if ($v.Code) { "Code:           $($v.Code.Display)" }; "App ID:         $($Analysis.State.Id)" }
-        "Saved:          $((Get-Date).ToString('yyyy-MM-dd HH:mm:ss'))"
+        "Saved:          $((Get-Date).ToString('yyyy-MM-dd HH:mm:ss', [Globalization.CultureInfo]::InvariantCulture))"
         if ($Session.Live) { "Time zone:      $((Get-TimeZone).Id), UTC$((Get-Date).ToString('zzz'))"; "Computer:       $env:COMPUTERNAME"; "Windows:        $($os.DisplayVersion), build $($os.CurrentBuild).$($os.UBR)"; "Intune agent:   $(if ($ime) { $ime.Version } else { 'not found' })"; "Administrator:  $(if (Test-Admin) { 'yes' } else { 'no' })"; "Logs of:        the last $days days" }
         else { if ((Get-DeviceLabel $false) -ne 'unknown device') { "Computer:       $(Get-DeviceLabel $false)" }; "Logs from:      $($Session.Path)" }
         if ($Text) { ''; $Text }

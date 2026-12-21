@@ -94,7 +94,11 @@ namespace IntuneAppWatch {
     static Regex[] Compile() { Regex[] r = new Regex[Map.Length / 2]; for (int i = 0; i < r.Length; i++) r[i] = new Regex(Map[2 * i + 1], RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled); return r; }
     public static string Area(string p) { for (int i = 0; i < Rules.Length; i++) if (Rules[i].IsMatch(p)) return Map[2 * i]; return "Program settings"; }
 
-    static readonly Regex Secret = new Regex("passw|pwd|secret|token|credential|licen[sc]e.?(?:key|code)|serial|api.?key|product.?key|pidkey", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+    static readonly Regex Secret = new Regex("passw|pwd|secret|token|credential|licen[sc]e.?(?:key|code)|serial|api.?key|access.?key|product.?key|pidkey|connection.?string|conn.?str|sas.?(?:token|url|key)|authori[sz]ation|auth.?(?:token|key)|cookie|session.?(?:key|token|id)|^pin$|private.?key", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+    // A value whose text holds a secret, whatever its name: key=value pairs, URLs with a user, bearer tokens and long random strings.
+    static readonly Regex SecretText = new Regex(@"(?:passw|pwd|secret|token|apikey|api_key|accountkey)\w*\s*[=:]|\bsig=|://[^/\s:@]+:[^/\s@]+@|\bBearer\s|^\s*(?![0-9A-Fa-f\-]+\s*$)(?=[^a-z]*[a-z])(?=[^A-Z]*[A-Z])(?=\D*\d)[A-Za-z0-9+/_\-]{32,}={0,2}\s*$|\b(?:sk|ghp|gho|xox[abp])[-_][A-Za-z0-9]{16,}", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+    // Values in the registry of a user are that person's own data. The recorder notes that they changed, never what they say.
+    public static string Mask(string path, string name, string value) { if (value == null) return ""; if (path.StartsWith("HKU\\", StringComparison.OrdinalIgnoreCase) && !path.StartsWith("HKU\\.DEFAULT", StringComparison.OrdinalIgnoreCase)) return value.Length == 0 ? "" : "(user value, " + value.Length + " characters)"; return Secret.IsMatch(name) || SecretText.IsMatch(value) ? "(hidden)" : value; }
     static RegistryKey Open(string p) { bool lm = p.StartsWith("HKLM\\", StringComparison.Ordinal); return RegistryKey.OpenBaseKey(lm ? RegistryHive.LocalMachine : RegistryHive.Users, RegistryView.Registry64).OpenSubKey(p.Substring(p.IndexOf('\\') + 1)); }
     public static bool Exists(string p) { try { using (RegistryKey k = Open(p)) return k != null; } catch (Exception) { return true; } }
     public static void Describe(List<FileFact> items, int maxSeconds) {
@@ -106,7 +110,7 @@ namespace IntuneAppWatch {
         try { using (RegistryKey k = Open(f.Path)) { if (k == null) { f.State = "Temporary"; continue; } StringBuilder b = new StringBuilder(); int n = 0;
             foreach (string v in k.GetValueNames()) {
               if (++n > 12 || b.Length > 400) { b.Append("; ..."); break; } object o = k.GetValue(v, null, RegistryValueOptions.DoNotExpandEnvironmentNames); string s = o is byte[] ? "(binary, " + ((byte[])o).Length + " bytes)" : o is string[] ? string.Join(" | ", (string[])o) : Convert.ToString(o);
-              if (Secret.IsMatch(v)) s = "(hidden)"; if (s.Length > 160) s = s.Substring(0, 160) + ".."; if (b.Length > 0) b.Append("; "); b.Append(v.Length == 0 ? "(Default)" : v).Append(" = ").Append(s); }
+              s = Mask(f.Path, v, s); if (s.Length > 160) s = s.Substring(0, 160) + ".."; if (b.Length > 0) b.Append("; "); b.Append(v.Length == 0 ? "(Default)" : v).Append(" = ").Append(s); }
             f.Detail = b.ToString(); } } catch (Exception) { }
       }
     }
@@ -121,8 +125,10 @@ namespace IntuneAppWatch {
     void Each(RegistryKey root, string path, Action<RegistryKey, string> found) { try { using (RegistryKey k = root.OpenSubKey(path)) { if (k == null) return; foreach (string n in k.GetSubKeyNames()) { try { using (RegistryKey s = k.OpenSubKey(n)) if (s != null) found(s, n); } catch (Exception) { } } } } catch (Exception) { } }
     void Values(RegistryKey root, string path, Action<string, string> found) { try { using (RegistryKey k = root.OpenSubKey(path)) { if (k == null) return; foreach (string n in k.GetValueNames()) found(n, Text(k, n)); } } catch (Exception) { } }
     void Set(string area, string name, string value) { Items[area + "\t" + name] = value; }
+    // Variables and autostart commands of a user: a secret by name or by text is hidden, and its length still shows a change.
+    static string Hide(string who, string name, string value) { string m = RegScan.Mask("HKLM\\x", name, value); return m == "(hidden)" ? "(hidden, " + value.Length + " characters)" : value; }
     void Variables(RegistryKey root, string path, string who) {
-      Values(root, path, delegate(string n, string v) { if (n.Equals("Path", StringComparison.OrdinalIgnoreCase)) { foreach (string e in v.Split(';')) if (e.Trim().Length > 0) Set("PATH", who + ": " + e.Trim(), ""); } else Set("Environment variable", who + ": " + n, v); });
+      Values(root, path, delegate(string n, string v) { if (n.Equals("Path", StringComparison.OrdinalIgnoreCase)) { foreach (string e in v.Split(';')) if (e.Trim().Length > 0) Set("PATH", who + ": " + e.Trim(), ""); } else Set("Environment variable", who + ": " + n, Hide(who, n, v)); });
     }
     void Programs(RegistryKey root, string path, string scope) { Each(root, path, delegate(RegistryKey s, string n) { string d = Text(s, "DisplayName"); if (d.Length > 0) Set("Installed program", scope + "\\" + n, (d + " " + Text(s, "DisplayVersion")).Trim()); }); }
     void Tasks(RegistryKey k, string path, int depth) { if (depth > 6) return; foreach (string n in k.GetSubKeyNames()) { if (depth == 0 && n == "Microsoft") continue; try { using (RegistryKey s = k.OpenSubKey(n)) { if (s == null) continue; if (s.GetValue("Id") != null) Set("Scheduled task", path + "\\" + n, ""); Tasks(s, path + "\\" + n, depth + 1); } } catch (Exception) { Set("Scheduled task", path + "\\" + n, ""); } } }
@@ -151,7 +157,7 @@ namespace IntuneAppWatch {
           if (!User.IsMatch(sid) && sid != ".DEFAULT") continue; string who = "User";
           if (sid == ".DEFAULT") who = "SYSTEM"; else try { using (RegistryKey k = lm.OpenSubKey(@"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\" + sid)) if (k != null) who = "User " + System.IO.Path.GetFileName(Convert.ToString(k.GetValue("ProfileImagePath"))); } catch (Exception) { }
           r.Programs(us, sid + "\\" + cv + "Uninstall", who); r.Variables(us, sid + "\\Environment", who); string w = who;
-          r.Values(us, sid + "\\" + cv + "Run", delegate(string n, string v) { r.Set("Autostart", w + ", Run: " + n, v); });
+          r.Values(us, sid + "\\" + cv + "Run", delegate(string n, string v) { r.Set("Autostart", w + ", Run: " + n, Hide(w, n, v)); });
       } } catch (Exception) { }
       return r;
     }
@@ -316,7 +322,9 @@ function New-ChangeRecord {
     param($What, $Files, $Scan, $State, [datetime[]]$Installs = @())
     $regBefore = if ($script:Recorder) { Select-Before $What.Start -Registry }; $stateBefore = if ($script:Recorder) { Select-Before $What.Start }
     $items = New-Object 'System.Collections.Generic.List[IntuneAppWatch.FileFact]'; $items.AddRange($Files.Items)
-    $reg = $Scan.Compare($regBefore, $What.From, $What.To, $What.End, $Installs); [IntuneAppWatch.RegScan]::Describe($reg, 15); $items.AddRange($reg)
+    # A registry scan that has not finished would show unread keys as removed, so it is left out and the record is marked as not complete.
+    # Assigned in two steps: an if statement would unroll the list on the pipeline.
+    $reg = New-Object 'System.Collections.Generic.List[IntuneAppWatch.FileFact]'; if ($Scan.Done) { $reg = $Scan.Compare($regBefore, $What.From, $What.To, $What.End, $Installs) }; [IntuneAppWatch.RegScan]::Describe($reg, 15); $items.AddRange($reg)
     if ($State -and $stateBefore) { $items.AddRange($State.Compare($stateBefore, $What.To)) }
     # Without administrator rights tasks are only visible as files.
     $tasks = @($items | Where-Object { $_.Group -eq 'System' -and $_.Kind -eq 'Scheduled task' } | ForEach-Object { $_.Path })
@@ -328,7 +336,7 @@ function New-ChangeRecord {
     $action = $What.Action
     if (-not $action) { $gone = @($items | Where-Object { $_.Group -eq 'System' -and $_.Kind -eq 'Installed program' -and $_.State -eq 'Removed' }); $action = if ($gone.Count -and -not $programs.Count) { 'Uninstall' } else { 'Install' } }
     return [pscustomobject]@{ Id = $What.Id; Name = $What.Name; Kind = $What.Kind; Action = $action; Start = $What.Start; End = $What.End; From = $What.From; To = $What.To; ExitCode = "$($What.ExitCode)"; Context = $What.Context; Limit = $What.Limit; Repair = [bool]$What.Repair
-        Live = $Files.Live; Complete = $Files.Complete; Before = [bool]$regBefore; Admin = (Test-Admin); Programs = $programs; Items = $items; File = '' }
+        Live = $Files.Live; Complete = ($Files.Complete -and $Scan.Done); Before = [bool]$regBefore; Admin = (Test-Admin); Programs = $programs; Items = $items; File = '' }
 }
 
 function Save-ChangeRecord {
@@ -341,7 +349,7 @@ function Save-ChangeRecord {
         if ($before.Count) { $Record.Items.AddRange([IntuneAppWatch.ChangeFile]::StillThere($before, [IntuneAppWatch.SystemState]::Read())) }
     }
     $head = [ordered]@{ Format = 1 }; foreach ($p in $Record.PSObject.Properties) { if ($p.Name -notin 'Items', 'File') { $head[$p.Name] = if ($p.Value -is [datetime]) { $p.Value.ToString('o') } else { $p.Value } } }
-    $name = "$(Get-SafeName $Record.Name)_$($Record.Start.ToString('yyyyMMdd-HHmmss'))_$(Get-ShortId $Record.Id).changes"
+    $name = "$(Get-SafeName $Record.Name)_$($Record.Start.ToString('yyyyMMdd-HHmmss', [Globalization.CultureInfo]::InvariantCulture))_$(Get-ShortId $Record.Id).changes"
     try {
         $Record.File = Join-Path $Folder $name; [IntuneAppWatch.ChangeFile]::Save($Record.File, (ConvertTo-Json -InputObject $head -Depth 4 -Compress), $Record.Items)
         # The newest 10 of every app are enough.
@@ -395,33 +403,169 @@ function Search-ChangeRecord {
     return Save-ChangeRecord (New-ChangeRecord $x $files $scan $null) $Folder
 }
 
+function Write-OwnProgress {
+    # One line that is written again every second: the time and the files that the setup has written so far.
+    param([datetime]$Start)
+    $c = Get-FileCount $Start; $w = [math]::Max(40, [Console]::WindowWidth - 1); $t = "  $((Get-Date).ToString('HH:mm:ss'))  $([int]$c.Files) new files, $([int]$c.Binaries) programs and DLLs  $($c.Last)"
+    [Console]::Write("`r" + $t.Substring(0, [math]::Min($w, $t.Length)).PadRight($w))
+}
+
+function Invoke-SystemRun {
+    # Runs one install or uninstall command as SYSTEM, the way the Intune agent does: in the package folder, without a window, with a time limit,
+    # and on 64-bit Windows from a 32-bit process, so the same paths and registry views apply as with Intune.
+    # Only for administrators: the tool makes a one-time scheduled task for SYSTEM and deletes it again. It never asks the background recorder, which runs no commands.
+    # $OnTick runs about twice a second while the setup runs. When it returns 'Stop', the setup is stopped.
+    param([string]$Command, [string]$Folder, [int]$Minutes = 60, [switch]$Native64, [scriptblock]$OnTick)
+    $out = [pscustomobject]@{ ExitCode = $null; TimedOut = $false; Stopped = $false; Error = ''; Shell = ''; MsiBusy = $false }
+    if (-not "$Command".Trim()) { $out.Error = 'No command.'; return $out }
+    if (-not (Test-Admin)) { $out.Error = 'A setup can only run as SYSTEM when the tool runs as administrator.'; return $out }
+    if (-not $Folder -or -not (Test-Path -LiteralPath $Folder -PathType Container)) { $out.Error = "The package folder was not found: $Folder"; return $out }
+    $Minutes = [math]::Max(1, [math]::Min(1440, $Minutes))
+    # The task service is 64-bit, so System32 is the 64-bit and SysWOW64 the 32-bit cmd.exe.
+    $wow = [Environment]::Is64BitOperatingSystem -and -not $Native64
+    $cmd = Join-Path $env:windir $(if ($wow) { 'SysWOW64\cmd.exe' } else { 'System32\cmd.exe' }); $out.Shell = if ($wow) { '32-bit, like the Intune agent' } else { '64-bit' }
+    $name = 'IntuneAppWatch-Run-' + -join (1..12 | ForEach-Object { '{0:x}' -f (Get-Random -Maximum 16) })
+    $start = Get-Date; $res = [int64]267011; $seen = $false; $keep = $false
+    # Intune runs the package from its own copy in IMECache, which only SYSTEM and administrators can change. The tool does the same,
+    # so nobody can swap a file while it runs as SYSTEM, and a share or a mapped drive that SYSTEM cannot reach still works.
+    # Under Program Files: a standard user can create nothing there, so nobody can put a folder or a link in place before the tool does.
+    $runs = Join-Path $env:ProgramFiles 'IntuneAppWatch\Run'; $stage = Join-Path $runs $name
+    # Tasks and copies of earlier runs that ended without cleaning up, for example because the window was closed.
+    Get-ScheduledTask -TaskName 'IntuneAppWatch-Run-*' -ErrorAction SilentlyContinue | Where-Object { "$($_.State)" -ne 'Running' } | Unregister-ScheduledTask -Confirm:$false -ErrorAction SilentlyContinue
+    Get-ChildItem -LiteralPath $runs -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -like 'IntuneAppWatch-Run-*' -and $_.CreationTime -lt (Get-Date).AddDays(-1) } | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+    try {
+        [void](New-Item -ItemType Directory -Path $stage -Force -ErrorAction Stop)
+        $acl = New-Object Security.AccessControl.DirectorySecurity; $acl.SetAccessRuleProtection($true, $false)
+        foreach ($sid in 'S-1-5-18', 'S-1-5-32-544') { $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule (New-Object Security.Principal.SecurityIdentifier $sid), 'FullControl', 'ContainerInherit, ObjectInherit', 'None', 'Allow')) }
+        Set-Acl -LiteralPath $stage -AclObject $acl
+        Copy-Item -Path (Join-Path ([Management.Automation.WildcardPattern]::Escape((Resolve-Path -LiteralPath $Folder).ProviderPath)) '*') -Destination $stage -Recurse -Force -ErrorAction Stop
+        # The marker IAW_RUN lets the tool find this cmd.exe and the programs it started, to stop all of them on Esc or at the time limit.
+        $action = New-ScheduledTaskAction -Execute $cmd -Argument "/d /s /c `"set IAW_RUN=$name&& $Command`"" -WorkingDirectory $stage
+        $who = New-ScheduledTaskPrincipal -UserId 'S-1-5-18' -LogonType ServiceAccount -RunLevel Highest
+        $set = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew -ExecutionTimeLimit ([timespan]::FromMinutes($Minutes + 5))
+        [void](Register-ScheduledTask -TaskName $name -TaskPath '\' -Action $action -Principal $who -Settings $set -Description 'One test run of Intune App Log Analyzer+AI. Deleted after the run.' -Force -ErrorAction Stop)
+        $start = Get-Date; Start-ScheduledTask -TaskName $name -ErrorAction Stop
+        # 267009 = the task runs, 267011 = it has not run yet. Any other result is the exit code of cmd.exe, which is the exit code of the command.
+        while ($true) {
+            Start-Sleep -Milliseconds 500
+            $state = "$((Get-ScheduledTask -TaskName $name -ErrorAction Stop).State)"; $res = [int64](Get-ScheduledTaskInfo -TaskName $name -ErrorAction Stop).LastTaskResult; if ($state -eq 'Running') { $seen = $true }
+            if ($state -notin 'Running', 'Queued' -and $res -notin 267009, 267011) { break }
+            if ($state -notin 'Running', 'Queued' -and $res -eq 267011 -and ((Get-Date) - $start).TotalSeconds -ge 60) { $out.Error = 'Windows did not start the task.'; return $out }
+            if ((Get-Date) -ge $start.AddMinutes($Minutes)) { $out.TimedOut = $true; break }
+            if ($OnTick -and "$(& $OnTick)" -eq 'Stop') { $out.Stopped = $true; break }
+        }
+        if ($out.TimedOut -or $out.Stopped) {
+            Stop-SystemRunTree $name; Stop-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue
+            # An MSI installs in the Windows Installer service, which is no child of the setup. While it still works, its source stays in place.
+            for ($i = 0; $i -lt 30 -and (Test-MsiBusy); $i++) { Start-Sleep -Seconds 1 }
+            if (Test-MsiBusy) { $out.MsiBusy = $true; $keep = $true }
+            return $out
+        }
+        $out.ExitCode = [BitConverter]::ToInt32([BitConverter]::GetBytes([uint32]($res -band 4294967295)), 0)
+        # An error of the task service itself (task codes 0x80041300-0x8004131F, a bad folder, access denied, refused), for a task never seen running, is no exit code of the setup.
+        if (-not $seen -and (($res -ge [int64]2147750656 -and $res -le [int64]2147750687) -or $res -in [int64]2147942667, [int64]2147942405, [int64]2147946720)) { $out.Error = "Windows could not start the command as SYSTEM: $((Get-ErrorInfo $out.ExitCode).Title)."; $out.ExitCode = $null }
+        return $out
+    }
+    catch { $out.Error = "The task for SYSTEM could not run: $($_.Exception.Message)"; return $out }
+    finally { Unregister-ScheduledTask -TaskName $name -Confirm:$false -ErrorAction SilentlyContinue; if (-not $keep) { Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue }; if (-not @(Get-ChildItem -LiteralPath $runs -Force -ErrorAction SilentlyContinue).Count) { Remove-Item -LiteralPath $runs -Force -ErrorAction SilentlyContinue } }
+}
+
+function Test-MsiBusy {
+    # Windows Installer holds this mutex while it runs an installation.
+    $m = $null
+    try { if ([Threading.Mutex]::TryOpenExisting('Global\_MSIExecute', [ref]$m)) { $m.Dispose(); return $true } } catch [UnauthorizedAccessException] { return $true } catch { Write-Verbose $_.Exception.Message }
+    return $false
+}
+
+function Stop-SystemRunTree {
+    # Ends the cmd.exe of one test run and every program it started, the deepest first. Stopping the task alone would end only cmd.exe.
+    param([string]$Name)
+    try {
+        $all = @(Get-CimInstance Win32_Process -ErrorAction Stop)
+        $found = [System.Collections.Generic.List[object]]::new(); foreach ($p in @($all | Where-Object { $_.Name -eq 'cmd.exe' -and "$($_.CommandLine)" -like "*IAW_RUN=$Name&&*" })) { $found.Add($p) }
+        # A child must be younger than its parent, so a reused process ID never pulls in a stranger.
+        for ($i = 0; $i -lt $found.Count; $i++) { $p = $found[$i]; foreach ($c in @($all | Where-Object { $_.ParentProcessId -eq $p.ProcessId -and $_.CreationDate -ge $p.CreationDate })) { if (-not ($found | Where-Object { $_.ProcessId -eq $c.ProcessId })) { $found.Add($c) } } }
+        for ($i = $found.Count - 1; $i -ge 0; $i--) { Stop-Process -Id $found[$i].ProcessId -Force -ErrorAction SilentlyContinue }
+    } catch { Write-Verbose "The programs of the run could not be listed: $($_.Exception.Message)" }
+}
+
+function Get-ExitCodeText {
+    # What Intune does with an exit code when the app keeps the default return codes.
+    param($Code)
+    if ($null -eq $Code) { return '' }
+    $c = [int64]$Code
+    $kind = switch ($c) { 0 { 'Success' } 1707 { 'Success' } 3010 { 'Soft reboot: success, a restart is needed' } 1641 { 'Hard reboot: success, Windows restarts' } 1618 { 'Retry: another installation was running' } default { 'Failed' } }
+    $info = if ($c -notin 0, 1707, 3010, 1641) { Get-ErrorInfo $c } else { $null }
+    return "Exit code $c. With the default return codes of Intune: $kind.$(if ($info -and $info.Title) { " $($info.Title)." })"
+}
+
+function Read-OwnRun {
+    # Asks how a tracked setup starts. Returns nothing when the user starts it by hand, or the command to run as SYSTEM.
+    Write-Host ''; Write-Host '  How does the setup start?' -ForegroundColor White
+    Write-Host '   1 = I start it myself (Enter)'
+    Write-Host '   2 = The tool starts it as SYSTEM, like Intune: 32-bit, no window, with a time limit. Needs administrator rights.'
+    if ("$(Read-Host '  1 or 2')".Trim() -ne '2') { return }
+    if (-not (Test-Admin)) { Write-Wrapped 'Start the tool as administrator to run a setup as SYSTEM. You can still start the setup yourself with 1.' '  ' '' 'Yellow'; return [pscustomobject]@{ Cancel = $true } }
+    $dir = "$(Read-Host '  Package folder: the folder you give IntuneWinAppUtil with -c')".Trim().Trim('"')
+    if (-not $dir -or -not (Test-Path -LiteralPath $dir -PathType Container)) { Write-Host "  Folder not found: $dir" -ForegroundColor Yellow; return [pscustomobject]@{ Cancel = $true } }
+    $cmd = "$(Read-Host '  Command, exactly as you will type it in Intune')".Trim(); if (-not $cmd) { return [pscustomobject]@{ Cancel = $true } }
+    $kind = if ("$(Read-Host '  Is this the uninstall command? (Y = yes, Enter = install)')".Trim() -eq 'y') { 'Uninstall' } else { 'Install' }
+    $m = 60; $t = "$(Read-Host '  Installation time required in minutes, as in Intune (Enter = 60)')".Trim(); if ($t) { $n = 0; if ([int]::TryParse($t, [ref]$n) -and $n -ge 1 -and $n -le 1440) { $m = $n } else { Write-Host '  Not a number from 1 to 1440, so 60 minutes.' -ForegroundColor Yellow } }
+    # The same checks as the package check, before anything runs.
+    foreach ($i in @(Get-CommandPitfall $cmd $kind.ToLowerInvariant())) { Write-Wrapped "$($i.Severity): $($i.Text)$(if ($i.Fix) { " $($i.Fix)" })" '  ' '' 'Yellow' }
+    return [pscustomobject]@{ Cancel = $false; Folder = $dir; Command = $cmd; Action = $kind; Minutes = $m }
+}
+
 function Invoke-OwnSetup {
-    # Notes the changes of a setup that the user starts by hand, without Intune. Install and uninstall.
+    # Notes the changes of a setup that the user starts by hand, or that the tool starts as SYSTEM like Intune, without Intune. Install and uninstall.
+    # Afterwards the recommended detection rule is tested on this device, as Intune would test it.
     param([string]$Folder)
-    Write-Host ''; Write-ToolName; Write-Host '  TRACK A SETUP THAT YOU START YOURSELF' -ForegroundColor Cyan
+    Write-Host ''; Write-ToolName; Write-Host '  TRACK A SETUP BEFORE YOU BUILD THE PACKAGE' -ForegroundColor Cyan
     Write-Wrapped 'Use this to test a setup before you build the Intune package. Track the uninstallation with the same name, then you also see what it leaves behind.' '  ' '' 'Gray'
     $name = "$(Read-Host '  Name of the app (Enter = cancel)')".Trim(); if (-not $name) { return }
+    $run = Read-OwnRun; if ($run -and $run.Cancel) { return }
     Write-Host '  Getting ready, about 10 seconds. Do not start the setup yet...' -ForegroundColor DarkGray
     Import-ChangeSource; if (-not (Start-Recorder $Folder)) { Write-Host '  Windows does not allow to watch the drive. The files are searched afterwards.' -ForegroundColor Yellow }
     $r = $script:Recorder; $last = $r.Scans[$r.Scans.Count - 1]
     if ($last.Done) { $last = [IntuneAppWatch.RegScan]::Start((Get-RegistryPlace)); $r.Scans = @($r.Scans + $last | Select-Object -Last 2) }
     [void]$last.Wait(120); $r.States = @($r.States + [IntuneAppWatch.SystemState]::Read() | Select-Object -Last 3); $start = Get-Date
-    Write-Host ''; Write-Host '  READY. Start your setup now. Press Enter here when it has finished (Esc = cancel).' -ForegroundColor Green
-    if (Test-Keyboard) {
-        $next = Get-Date
-        while ($true) {
-            if ([Console]::KeyAvailable) { $k = [Console]::ReadKey($true).Key; if ($k -eq 'Enter') { break }; if ($k -eq 'Escape') { Write-Host ''; return } }
-            if ((Get-Date) -ge $next) { $next = (Get-Date).AddSeconds(1); $c = Get-FileCount $start; $w = [math]::Max(40, [Console]::WindowWidth - 1); $t = "  $((Get-Date).ToString('HH:mm:ss'))  $([int]$c.Files) new files, $([int]$c.Binaries) programs and DLLs  $($c.Last)"; [Console]::Write("`r" + $t.Substring(0, [math]::Min($w, $t.Length)).PadRight($w)) }
-            Start-Sleep -Milliseconds 100
-        }
-        Write-Host ''
-    } else { [void](Read-Host '  Enter') }
+    $exit = ''; $context = 'Own'; $action = ''; $limit = $null
+    if ($run) {
+        Write-Host ''; Write-Host "  RUNNING as SYSTEM: $($run.Command)$(if (Test-Keyboard) { '   (Esc = stop)' })" -ForegroundColor Green
+        # The block runs inside Invoke-SystemRun and finds $ownClock there through the caller. A hashtable, so the time of the next line can change.
+        $ownClock = @{ Keys = (Test-Keyboard); Next = (Get-Date); Start = $start }
+        $tick = { if ($ownClock.Keys -and [Console]::KeyAvailable -and [Console]::ReadKey($true).Key -eq 'Escape') { return 'Stop' }; if ($ownClock.Keys -and (Get-Date) -ge $ownClock.Next) { $ownClock.Next = (Get-Date).AddSeconds(1); Write-OwnProgress $ownClock.Start } }
+        $res = Invoke-SystemRun -Command $run.Command -Folder $run.Folder -Minutes $run.Minutes -OnTick $tick
+        if ($ownClock.Keys) { Write-Host '' }
+        if ($res.Error) { Write-Wrapped $res.Error '  ' '' 'Yellow'; return }
+        $msi = if ($res.MsiBusy) { ' Windows Installer is still working on an installation and ends it by itself. Wait for it before you test again.' } else { '' }
+        if ($res.Stopped) { Write-Wrapped "Stopped: the setup and the programs it started were ended. Nothing was saved.$msi" '  ' '' 'Yellow'; return }
+        if ($res.TimedOut) { Write-Wrapped "The setup did not end within $($run.Minutes) minutes. Intune would report it as failed (Intune itself leaves the setup running). The tool ended the setup and the programs it started.$msi Raise 'Installation time required', or check that the command is silent." '  ' '' 'Yellow' }
+        else { Write-Wrapped (Get-ExitCodeText $res.ExitCode) '  ' '' $(if ($res.ExitCode -in 0, 1707, 3010, 1641) { 'Green' } else { 'Yellow' }) }
+        $exit = if ($res.TimedOut) { 'timeout' } else { "$($res.ExitCode)" }; $context = "SYSTEM, $($res.Shell)"; $action = $run.Action; $limit = $run.Minutes
+        Write-Host '  Waiting 20 seconds for files that the setup writes after it has returned...' -ForegroundColor DarkGray; Start-Sleep -Seconds 20
+    }
+    else {
+        Write-Host ''; Write-Host '  READY. Start your setup now. Press Enter here when it has finished (Esc = cancel).' -ForegroundColor Green
+        if (Test-Keyboard) {
+            $next = Get-Date
+            while ($true) {
+                if ([Console]::KeyAvailable) { $k = [Console]::ReadKey($true).Key; if ($k -eq 'Enter') { break }; if ($k -eq 'Escape') { Write-Host ''; return } }
+                if ((Get-Date) -ge $next) { $next = (Get-Date).AddSeconds(1); Write-OwnProgress $start }
+                Start-Sleep -Milliseconds 100
+            }
+            Write-Host ''
+        } else { [void](Read-Host '  Enter') }
+    }
     $end = Get-Date; Write-Host '  Comparing...' -ForegroundColor DarkGray
-    $what = [pscustomobject]@{ Id = "own-$(Get-NameId $name)"; Name = $name; Kind = 'Own'; Action = ''; Start = $start; End = $end; From = $start; To = $end.AddSeconds(3); ExitCode = ''; Context = 'Own'; Limit = $null }
+    $what = [pscustomobject]@{ Id = "own-$(Get-NameId $name)"; Name = $name; Kind = 'Own'; Action = $action; Start = $start; End = $end; From = $start; To = $end.AddSeconds(3); ExitCode = $exit; Context = $context; Limit = $limit }
     Start-Sleep -Seconds 3
     # What was tracked before is not a foreign program: install and uninstall often follow each other directly.
     $state = [IntuneAppWatch.SystemState]::Read(); $files = Get-InstallFile $what -Installs $r.Own; $scan = [IntuneAppWatch.RegScan]::Start((Get-RegistryPlace)); [void]$scan.Wait(120)
-    $rec = Save-ChangeRecord (New-ChangeRecord $what $files $scan $state $r.Own) $Folder; $r.Own += $what.From, $what.To
+    $rec = New-ChangeRecord $what $files $scan $state $r.Own
+    # The recommended detection rule, tested live as Intune would test it. After an uninstallation the rule of the last installation must not match any more.
+    try { $check = @(Test-RecordedRule $rec $Folder); if ($check.Count) { $rec | Add-Member -NotePropertyName RuleCheck -NotePropertyValue $check -Force } } catch { Write-ToolError 'Detection rule test' $_ }
+    $rec = Save-ChangeRecord $rec $Folder; $r.Own += $what.From, $what.To
     $r.Scans = @($r.Scans + $scan | Select-Object -Last 2); $r.States = @($r.States + $state | Select-Object -Last 3)
     return $rec
 }

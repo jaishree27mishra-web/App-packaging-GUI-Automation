@@ -39,11 +39,11 @@ function Write-TextSafe {
 
 function Write-BackgroundStatus {
     param([string]$File, [datetime]$Started, [string]$State, $Pause)
-    $o = [ordered]@{ Started = $Started.ToString('yyyy-MM-dd HH:mm:ss'); Beat = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss'); BeatUtc = [datetime]::UtcNow.ToString('o'); State = $State; Version = "$script:ToolVersion"; Pause = 'Off' }
+    $o = [ordered]@{ Started = $Started.ToString('yyyy-MM-dd HH:mm:ss', [Globalization.CultureInfo]::InvariantCulture); Beat = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss', [Globalization.CultureInfo]::InvariantCulture); BeatUtc = [datetime]::UtcNow.ToString('o'); State = $State; Version = "$script:ToolVersion"; Pause = 'Off' }
     if ($Pause) {
         $s = $Pause.State; $now = [datetime]::UtcNow
         if ($Pause.Signal) { $o.Pause = 'On'; $o.PauseName = $Pause.Name }
-        if ($s.Paused) { $o.PausedUntil = $s.UntilUtc.ToLocalTime().ToString('yyyy-MM-dd HH:mm:ss'); $o.PausedUntilUtc = $s.UntilUtc.ToString('o'); $o.PauseKind = $s.Kind }
+        if ($s.Paused) { $o.PausedUntil = $s.UntilUtc.ToLocalTime().ToString('yyyy-MM-dd HH:mm:ss', [Globalization.CultureInfo]::InvariantCulture); $o.PausedUntilUtc = $s.UntilUtc.ToString('o'); $o.PauseKind = $s.Kind }
         $o.PauseLeft = [int][math]::Max(0, [math]::Floor($script:PauseBudget - (Get-PauseUsed $s $now)))
         $o.Pauses = @(@($s.History | Where-Object { $_.ToUtc -gt $now.AddHours(-24) }) + @(if ($s.Paused) { [pscustomobject]@{ FromUtc = $s.FromUtc; ToUtc = $s.UntilUtc } }) | ForEach-Object { [ordered]@{ From = $_.FromUtc.ToString('o'); To = $_.ToUtc.ToString('o') } })
     }
@@ -142,7 +142,7 @@ function Save-IntuneStatus {
     $all = [ordered]@{}
     foreach ($id in $Ids) {
         $r = @(Get-ImeRegistryState $id $Hive $Root | Where-Object { $_ }); if (-not $r.Count) { continue }
-        $all[$id.ToLowerInvariant()] = @($r | ForEach-Object { $_.LastStart = if ($_.LastStart -is [datetime]) { $_.LastStart.ToString('yyyy-MM-dd HH:mm:ss') } else { $null }; $_ })
+        $all[$id.ToLowerInvariant()] = @($r | ForEach-Object { $_.LastStart = if ($_.LastStart -is [datetime]) { $_.LastStart.ToString('yyyy-MM-dd HH:mm:ss', [Globalization.CultureInfo]::InvariantCulture) } else { $null }; $_ })
     }
     Write-TextSafe (Join-Path $Folder 'intune-status.json') (ConvertTo-Json -InputObject $all -Depth 4 -Compress)
 }
@@ -184,7 +184,7 @@ function Start-BackgroundRecorder {
                         'Paused' {
                             # The status first, so the window shows the pause at once. Saving a running installation can take a minute.
                             Write-BackgroundStatus $StatusFile $since 'Paused' $pause; $cut = Save-PausedRecord $live $Folder; Stop-Recorder; $beat = [datetime]::MinValue
-                            Write-RecorderLog $log "Paused for $($pause.State.Minutes) minutes, until $($pause.State.UntilUtc.ToLocalTime().ToString('yyyy-MM-dd HH:mm:ss')).$(if ($cut) { " Running installations: $cut. Their lists are marked as not complete." })"
+                            Write-RecorderLog $log "Paused for $($pause.State.Minutes) minutes, until $($pause.State.UntilUtc.ToLocalTime().ToString('yyyy-MM-dd HH:mm:ss', [Globalization.CultureInfo]::InvariantCulture)).$(if ($cut) { " Running installations: $cut. Their lists are marked as not complete." })"
                         }
                         { $_ -in 'Resumed', 'Ended' } { Write-RecorderLog $log "Recording again ($(if ($_ -eq 'Ended') { 'the time was over' } else { 'on request' }))."; $beat = [datetime]::MinValue }
                         'Refused' { if (((Get-Date) - $pause.Refused).TotalSeconds -ge 60) { $pause.Refused = Get-Date; Write-RecorderLog $log 'A pause request was refused: already paused for 8 hours in the last 24 hours.' } }
@@ -287,7 +287,7 @@ function Write-RecorderLog {
     param([string]$File, [string]$Text)
     try {
         if ((Test-Path -LiteralPath $File) -and (Get-Item -LiteralPath $File).Length -gt 64KB) { Move-Item -LiteralPath $File -Destination "$File.old" -Force }
-        [IO.File]::AppendAllText($File, "$((Get-Date).ToString('yyyy-MM-dd HH:mm:ss'))  $Text`r`n")
+        [IO.File]::AppendAllText($File, "$((Get-Date).ToString('yyyy-MM-dd HH:mm:ss', [Globalization.CultureInfo]::InvariantCulture))  $Text`r`n")
     } catch { Write-Verbose $_.Exception.Message }
 }
 
@@ -321,7 +321,7 @@ function Save-PausedRecord {
         try {
             $state = [IntuneAppWatch.SystemState]::Read(); $files = Get-InstallFile $w; $scan = [IntuneAppWatch.RegScan]::Start((Get-RegistryPlace)); [void]$scan.Wait(90)
             $rec = New-ChangeRecord $w $files $scan $state
-            if (-not $over) { $rec.Complete = $false; $rec | Add-Member -NotePropertyName Paused -NotePropertyValue $now.ToString('yyyy-MM-dd HH:mm'); $n++ }
+            if (-not $over) { $rec.Complete = $false; $rec | Add-Member -NotePropertyName Paused -NotePropertyValue $now.ToString('yyyy-MM-dd HH:mm', [Globalization.CultureInfo]::InvariantCulture); $n++ }
             [void](Save-ChangeRecord $rec $Folder); $r.Done["$($x.Id)|$($x.Start.Ticks)"] = $true
         } catch { Write-ToolError 'Background recorder' $_ }
     }

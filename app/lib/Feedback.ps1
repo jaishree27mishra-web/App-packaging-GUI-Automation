@@ -3,7 +3,7 @@
 # So no mail password is needed, and the user sees every word before it leaves the computer.
 
 $script:FeedbackTo = 'jaishree-singh@hcl.com'
-$script:ToolVersion = '2.2'
+$script:ToolVersion = '2.3'
 
 function Get-FeedbackMail {
     # Subject and text of the mail. Only facts about the tool and Windows, no app names, logs, computer or user names.

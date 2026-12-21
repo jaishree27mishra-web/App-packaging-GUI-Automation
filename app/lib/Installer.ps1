@@ -104,13 +104,14 @@ function Get-CommandLogPath {
     # Log files named in the install command: msiexec /l*v, /log, Inno /LOG=, -log, InstallShield /f2 and /v"/l*v ...".
     param([string]$Command)
     $c = "$Command" -replace '\\"', '"'
-    $rx = '(?i)(?:[/-]l\*?[a-z+!*]*|[/-]log(?:file)?[=:]?|/f2)\s*"?([^"\s]+\.(?:log|txt))"?|/LOG="([^"]+)"'
-    @([regex]::Matches($c, $rx) | ForEach-Object { "$($_.Groups[1].Value)$($_.Groups[2].Value)" } | Where-Object { $_ } | ForEach-Object { Expand-Place $_ } | Select-Object -Unique)
+    # A quoted path may hold spaces: /l*v "C:\Windows\Logs\Software\My App.log".
+    $rx = '(?i)(?:[/-]l\*?[a-z+!*]*|[/-]log(?:file)?[=:]?|/f2)\s*(?:"([^"]+?\.(?:log|txt))"|([^"\s]+\.(?:log|txt)))|/LOG="([^"]+)"'
+    @([regex]::Matches($c, $rx) | ForEach-Object { "$($_.Groups[1].Value)$($_.Groups[2].Value)$($_.Groups[3].Value)" } | Where-Object { $_ } | ForEach-Object { Expand-Place $_ } | Select-Object -Unique)
 }
 
 function Get-UserTempPath {
     # %TEMP% of the signed-in user, for apps that install as User. Read from the profile list, nothing is changed.
-    $who = try { "$((Get-CimInstance Win32_ComputerSystem -ErrorAction Stop).UserName)" } catch { '' }
+    $who = Get-SignedInUser
     if (-not $who) { return $null }
     try { $sid = ([Security.Principal.NTAccount]$who).Translate([Security.Principal.SecurityIdentifier]).Value; $p = (Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\$sid" -ErrorAction Stop).ProfileImagePath; Join-Path $p 'AppData\Local\Temp' } catch { $null }
 }
@@ -136,7 +137,9 @@ function Get-SessionTime {
     $head = $Text.Substring(0, [math]::Min(2000, $Text.Length)); $out = [datetime]::MinValue
     $m = $script:EntryRx.Match($head); if ($m.Success) { return (ConvertTo-LogTime $m.Groups['d'].Value $m.Groups['t'].Value) }
     if ($head -match '(?i)(?:logging started|Protokollierung gestartet):\s*(\S+)\s+(\d{1,2}:\d{2}:\d{2})') {
-        foreach ($f in 'M/d/yyyy', 'd.M.yyyy', 'dd/MM/yyyy', 'yyyy-MM-dd') { if ([datetime]::TryParseExact("$($Matches[1]) $($Matches[2])", "$f H:mm:ss", $script:Inv, 'None', [ref]$out)) { return $out } }
+        # Windows Installer writes the date in the culture of the device: 12/10/2026 is 12 October on a day-first device.
+        $first = if ((Get-DateCulture $Matches[1]).Name -eq 'en-GB') { @('d/M/yyyy', 'M/d/yyyy') } else { @('M/d/yyyy', 'd/M/yyyy') }
+        foreach ($f in @($first) + 'd.M.yyyy', 'd-M-yyyy', 'yyyy-MM-dd') { if ([datetime]::TryParseExact("$($Matches[1]) $($Matches[2])", "$f H:mm:ss", $script:Inv, 'None', [ref]$out)) { return $out } }
     }
     if ($head -match '(?m)^\[(\d{2}-\d{2}-\d{4} \d{2}:\d{2}:\d{2})' -and [datetime]::TryParseExact($Matches[1], 'MM-dd-yyyy HH:mm:ss', $script:Inv, 'None', [ref]$out)) { return $out }
     return $null
@@ -153,7 +156,7 @@ function Select-InstallerSession {
     $pick = $null; $why = ''
     if ($From) { $pick = @($ses | Where-Object { $_.Start -and $_.Start -ge $From.AddMinutes(-2) -and (-not $To -or $_.Start -le $To.AddMinutes(10)) }) | Select-Object -Last 1 }
     if ($pick) { $why = 'is inside the time of the attempt' } else { $pick = $ses[$ses.Count - 1]; $why = $(if ($From) { 'is the last one. No run starts inside the time of the attempt, so this log may be older' } else { 'is the last one' }) }
-    [pscustomobject]@{ Text = $pick.Text; Note = "The log holds $($ses.Count) runs. Run $($pick.N)$(if ($pick.Start) { " (started $($pick.Start.ToString('yyyy-MM-dd HH:mm:ss')))" }) $why and was used." }
+    [pscustomobject]@{ Text = $pick.Text; Note = "The log holds $($ses.Count) runs. Run $($pick.N)$(if ($pick.Start) { " (started $($pick.Start.ToString('yyyy-MM-dd HH:mm:ss', [Globalization.CultureInfo]::InvariantCulture)))" }) $why and was used." }
 }
 
 function Get-InstallerFinding {
@@ -191,7 +194,7 @@ function Get-PsadtFinding {
         # PSADT v3 and v4: "Execution completed successfully with exit code [0]", "Execution failed with exit code [1603]", v3 "Execution completed with exit code [1]. Function failed."
         if ($body -match '(?i)Execution (?<w>completed|failed)(?: successfully)? with exit code \[(?<x>-?\d+)\](?<f>.*Function failed)?') {
             $x = [int64]$Matches.x
-            if ($failAt -lt 0 -and ($Matches.w -eq 'failed' -or $Matches.f -or $x -notin 0, 3010, 1641)) { $failAt = $i; $out.Code = $x; $failCmd = $cmd; $failPhase = $phase }
+            if ($failAt -lt 0 -and ($Matches.w -eq 'failed' -or $Matches.f -or ($x -notin 0, 3010, 1641 -and $body -notmatch '(?i)completed successfully'))) { $failAt = $i; $out.Code = $x; $failCmd = $cmd; $failPhase = $phase }
         }
         # Final line. v3: "<name> Installation completed with exit code [n]." v4: "[<name>] install completed in [s] seconds with exit code [n]."
         if ($body -match '(?i)\b(Installation|Uninstallation|Repair|install|uninstall|repair|Deployment)\s+(completed|failed)\b.{0,40}?with exit code \[(?<x>-?\d+)\]' -and $body -notmatch '(?i)^Execution ') { $out.ExitCode = [int64]$Matches.x }

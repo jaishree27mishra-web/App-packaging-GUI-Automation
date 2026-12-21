@@ -14,14 +14,27 @@ function ConvertTo-LogTime {
     return $null
 }
 
+function Get-DateCulture {
+    # The culture that wrote a date like 05/12/2026 or 12-05-2026: the numbers decide when one of them is above 12.
+    # Otherwise slashes with AM or PM are the US order, dashes are day first (en-IN, nl), and other slashes follow the culture of this device, which wrote it.
+    param([string]$Text)
+    $us = [Globalization.CultureInfo]::GetCultureInfo('en-US'); $day = [Globalization.CultureInfo]::GetCultureInfo('en-GB')
+    if ($Text -notmatch '^\s*(\d{1,2})([/-])(\d{1,2})\2\d{4}') { return [Globalization.CultureInfo]::CurrentCulture }
+    $a = [int]$Matches[1]; $b = [int]$Matches[3]; $sep = $Matches[2]
+    if ($a -gt 12) { return $day }; if ($b -gt 12) { return $us }
+    if ($sep -eq '/' -and $Text -match '(?i)\b[AP]M\b') { return $us }
+    if ($sep -eq '-') { return $day }
+    # A device whose own dates have slashes and start with the day (en-GB, fr-FR, es-ES) wrote it day first. A device with dots or dashes did not write slashes itself.
+    $dtf = [Globalization.CultureInfo]::CurrentCulture.DateTimeFormat
+    return $(if ($dtf.DateSeparator -eq '/' -and $dtf.ShortDatePattern.TrimStart() -match '^[dD]') { $day } else { $us })
+}
+
 function ConvertTo-LooseDate {
-    # GRS dates are written in the culture of the device. Try invariant first, then the local culture.
+    # GRS dates are written in the culture of the device, as UTC. Day.month.year with dots is never the US order.
     param([string]$Text)
     $out = [datetime]::MinValue
-    # Day.month.year with dots is never the US order, so it is read as day first.
     if ($Text -match '^\s*\d{1,2}\.\d{1,2}\.\d{4}' -and [datetime]::TryParse($Text, [Globalization.CultureInfo]::GetCultureInfo('de-DE'), 'AssumeUniversal, AdjustToUniversal', [ref]$out)) { return $out.ToLocalTime() }
-    if ([datetime]::TryParse($Text, $script:Inv, 'AssumeUniversal, AdjustToUniversal', [ref]$out)) { return $out.ToLocalTime() }
-    if ([datetime]::TryParse($Text, [Globalization.CultureInfo]::CurrentCulture, 'AssumeUniversal, AdjustToUniversal', [ref]$out)) { return $out.ToLocalTime() }
+    foreach ($c in (Get-DateCulture $Text), $script:Inv, [Globalization.CultureInfo]::CurrentCulture) { if ([datetime]::TryParse(($Text -replace '^(\s*\d{1,2})-(\d{1,2})-(\d{4})', '$1/$2/$3'), $c, 'AssumeUniversal, AdjustToUniversal', [ref]$out)) { return $out.ToLocalTime() } }
     return $null
 }
 
@@ -335,7 +348,8 @@ function Update-AppState {
     $m = $Entry.Message; $t = $Entry.Time
     $State.LastEntry = $t
     if ($t -and $script:ActivityRx.IsMatch($m)) { $State.Active = $t }
-    $verb = if ($State.Intent -eq 4 -or ($State.Open -and $State.Open.Action -eq 'Uninstall')) { 'Uninstall' } else { 'Install' }
+    $intent = if ($State.Open -and $State.Open.Policy -and $null -ne $State.Open.Policy.Intent) { [int]$State.Open.Policy.Intent } else { $State.Intent }
+    $verb = if ($intent -eq 4 -or ($State.Open -and $State.Open.Action -eq 'Uninstall')) { 'Uninstall' } else { 'Install' }
 
     if ($State.Evidence.Count -gt 3000) { $State.Evidence.RemoveRange(0, 500) }
     if ($m -notmatch 'GRS values|ReportingState|prior AppAuthority|no subscriber') { $State.Evidence.Add($Entry) }
@@ -390,7 +404,7 @@ function Update-AppState {
             if ($m -match 'targeted intent: RequiredUninstall') { $State.Desired = 'NotPresent' }
             if ($m -match 'Resolved local start time = ([^\r\n]+)|Local start time = ([^\r\n]+)') {
                 $raw = "$($Matches[1])$($Matches[2])".Trim(); $d = [datetime]::MinValue
-                if ([datetime]::TryParse($raw, [Globalization.CultureInfo]::InvariantCulture, 'None', [ref]$d) -and $d.Year -gt 2000) { $State.ScheduleStart = $d }
+                if ([datetime]::TryParse(($raw -replace '^(\s*\d{1,2})-(\d{1,2})-(\d{4})', '$1/$2/$3'), (Get-DateCulture $raw), 'None', [ref]$d) -and $d.Year -gt 2000) { $State.ScheduleStart = $d }
             }
             return
         }
@@ -533,7 +547,9 @@ function Get-SessionNow {
     # The clock on a live device. For copied logs the last line of all logs, not the last line of this app: then a run that never ended is seen.
     param($Session, $State)
     if ($Session.Live) { return Get-Date }
-    if ($Session.LastTime) { return $Session.LastTime }
+    # Check-in lines name no app, but they show that the agent kept running. A run without an end is then judged against that time.
+    $last = @($Session.LastTime, $(if ($Session.PSObject.Properties['LastCheckin']) { $Session.LastCheckin }) | Where-Object { $_ -is [datetime] } | Sort-Object | Select-Object -Last 1)
+    if ($last.Count) { return $last[0] }
     if ($State -and $State.LastEntry) { return $State.LastEntry }
     return Get-Date
 }
@@ -546,6 +562,9 @@ function Get-Verdict {
     $want = if ($gone) { 'NotDetected' } else { 'Detected' }
     $ok = $State.Detection -eq $want
     $a = if ($State.Attempts.Count) { $State.Attempts[$State.Attempts.Count - 1] } else { $null }
+    # An attempt is judged by the intent of the revision it ran with. Switching the assignment to Uninstall must not turn an earlier installation into a failed uninstallation.
+    $gone = if ($a -and $a.Policy -and $null -ne $a.Policy.Intent) { [int]$a.Policy.Intent -eq 4 } else { $State.Intent -eq 4 }
+    $want = if ($gone) { 'NotDetected' } else { 'Detected' }; $ok = $State.Detection -eq $want
     $rep = $State.Report; $repState = 0; $repCode = $null
     if ($rep) { if ($null -ne $rep.EnforcementState) { $repState = [int]$rep.EnforcementState }; if ($rep.EnforcementErrorCode) { $repCode = $rep.EnforcementErrorCode } }
     if ($a -and $a.Action -eq 'Uninstall' -and -not $gone) {
@@ -573,16 +592,17 @@ function Get-Verdict {
         $confirmed = ($gone -and $a.ReportState -in 1016, 1018) -or $a.DetectionAfter -eq $want -or ($good -and -not $a.NotDetectedAfterSuccess -and $a.DetectionAfter -ne $(if ($gone) { 'Detected' } else { 'NotDetected' }) -and ($a.Status -eq 'Success' -or ($a.ReportState -ge 1000 -and $a.ReportState -lt 2000)))
         $later = $end -and $State.CycleStart -and $State.CycleStart -gt $end -and $State.DetectionTime -ge $State.CycleStart
         if ($later -and $confirmed -and -not $ok) {
-            $v.Why.Add("An earlier attempt at $($a.Start.ToString('yyyy-MM-dd HH:mm')) worked, but a newer check shows a different state. The app was probably $(if ($gone) { 'installed again' } else { 'removed' }) in the meantime.")
+            $v.Why.Add("An earlier attempt at $($a.Start.ToString('yyyy-MM-dd HH:mm', [Globalization.CultureInfo]::InvariantCulture)) worked, but a newer check shows a different state. The app was probably $(if ($gone) { 'installed again' } else { 'removed' }) in the meantime.")
             $a = $null
         }
     }
     if ($a -and (-not $run -or $null -eq $exit) -and $State.Download -and $State.Download.Error -and -not $a.WinGet) { $a = $null }
+    # Without an attempt the current intent counts again.
+    if (-not $a) { $gone = $State.Intent -eq 4; $want = if ($gone) { 'NotDetected' } else { 'Detected' }; $ok = $State.Detection -eq $want }
     if ($a) {
         $v.From = $a.Start; $v.To = $end
         if ($State.EspPhase -and $State.EspPhase -ne 'NotInEsp') {
             $v.Why.Add("This ran during Autopilot, Enrollment Status Page phase $($State.EspPhase). $(if ($State.EspPhase -eq 'DeviceSetup') { 'No user is signed in yet: user-context apps and apps that need a user wait for Account setup.' } else { 'The user is signed in: user-context apps run now.' })")
-            if ($v.Status -eq 'FAILED') { $v.Fix.Add('In ESP a failed tracked app stops the setup. Test the app once outside of Autopilot, and check the ESP time limit and the list of blocking apps.') }
         }
         # Several Windows users: every user has own attempts. This result is the one of the last attempt only.
         $users = @($State.Attempts | ForEach-Object { $_.User } | Where-Object { $_ -and $_ -ne '00000000-0000-0000-0000-000000000000' } | Select-Object -Unique)
@@ -596,7 +616,7 @@ function Get-Verdict {
         if ($later -and $ok -and -not $confirmed) {
             $v.Status = 'SUCCESS'; $v.Final = $true; $v.Stage = 'Detection'
             $v.Headline = if ($gone) { 'App is gone now, but the last Intune attempt had failed' } else { 'App is installed now, but the last Intune attempt had failed' }
-            $v.Why.Add("The attempt at $($a.Start.ToString('yyyy-MM-dd HH:mm')) ended with $(if ($null -ne $exit) { "exit code $exit ($((Get-ErrorInfo $exit).Title))" } else { 'an error' }). A later check satisfies the detection rule, so something else installed or removed the app.")
+            $v.Why.Add("The attempt at $($a.Start.ToString('yyyy-MM-dd HH:mm', [Globalization.CultureInfo]::InvariantCulture)) ended with $(if ($null -ne $exit) { "exit code $exit ($((Get-ErrorInfo $exit).Title))" } else { 'an error' }). A later check satisfies the detection rule, so something else installed or removed the app.")
             $v.Fix.Add('The package itself is not proven to work. Reset the VM and test it again.')
         }
         elseif (-not $run -and -not $a.End) { $v.Status = 'IN PROGRESS'; $v.Stage = 'Download'; $v.Headline = if ($who -eq 'Intune') { Get-DownloadText $State.Download } else { "$who is preparing the installation" }; & $slow }
@@ -626,11 +646,11 @@ function Get-Verdict {
             $v.Status = 'RESTART PENDING'; $v.Stage = 'Restart'; $v.Headline = 'Installer finished, a restart is pending'
             if ($null -ne $exit) { $v.Why.Add("The installer returned $exit, which is set as $($run.Mapping) in the app.") }
             if ($a.ReportState -in $script:RestartStates) { $v.Why.Add("Reported to Intune: $($script:EnforcementStates[$a.ReportState]).") }
-            $v.Why.Add("The detection rule does not find the app yet. This is expected until the device restarts. $(if ($script:BootTime) { "Last start of Windows: $($script:BootTime.ToString('yyyy-MM-dd HH:mm'))." } else { 'The start time of Windows is not known for these logs.' })")
+            $v.Why.Add("The detection rule does not find the app yet. This is expected until the device restarts. $(if ($script:BootTime) { "Last start of Windows: $($script:BootTime.ToString('yyyy-MM-dd HH:mm', [Globalization.CultureInfo]::InvariantCulture))." } else { 'The start time of Windows is not known for these logs.' })")
             $v.Fix.Add('Restart the device, wait for the next Intune check (or sync), then analyse again. Only a failed detection after the restart is a real error.')
         }
         elseif ($a.NotDetectedAfterSuccess -or ($good -and $a.DetectionAfter -and $a.DetectionAfter -ne $want) -or ($good -and $a.ReportState -eq 5000)) {
-            if ($booted) { $v.Why.Add("The device restarted at $($script:BootTime.ToString('yyyy-MM-dd HH:mm')) and the detection rule still fails after the restart.") }
+            if ($booted) { $v.Why.Add("The device restarted at $($script:BootTime.ToString('yyyy-MM-dd HH:mm', [Globalization.CultureInfo]::InvariantCulture)) and the detection rule still fails after the restart.") }
             if ($gone) { & $fail $(if ($who -eq 'Intune') { $null } else { '0x87D00325' }) 'Detection' 'Uninstall returned success, but the app is still detected'; $v.Why.Add('The detection rule still finds the app after the uninstall command finished.'); $v.Fix.Add('Check if the uninstall command removes exactly what the detection rule looks for.') }
             else { & $fail $(if ($who -eq 'Intune') { '0x87D1041C' } else { '0x87D00324' }) 'Detection' 'Installed, but the detection rule did not find the app'; if ($null -ne $exit) { $v.Why.Insert(0, "The installer returned $exit ($($run.Mapping)).") } }
         }
@@ -643,8 +663,9 @@ function Get-Verdict {
             if ($a.Runs.Count -gt 1) { $v.Why.Add("$who started the installer $($a.Runs.Count) times.") }
         }
         # Tested: this result comes from a real attempt. Only these results are saved in the database.
+        if ($v.Status -eq 'FAILED' -and $State.EspPhase -and $State.EspPhase -ne 'NotInEsp') { $v.Fix.Add('In ESP a failed tracked app stops the setup. Test the app once outside of Autopilot, and check the ESP time limit and the list of blocking apps.') }
         $v.Tested = $v.Status -eq 'FAILED' -or ($v.Status -eq 'SUCCESS' -and $confirmed -and $good)
-        if ($v.Status -eq 'FAILED' -and $State.GrsTime) { $v.Fix.Add("Intune retries a failed required app at the earliest 24 hours after the last start ($($State.GrsTime.ToString('yyyy-MM-dd HH:mm'))), not at every sync. For a quick retest create a new app or see: $($script:Url.Grs)") }
+        if ($v.Status -eq 'FAILED' -and $State.GrsTime) { $v.Fix.Add("Intune retries a failed required app at the earliest 24 hours after the last start ($($State.GrsTime.ToString('yyyy-MM-dd HH:mm', [Globalization.CultureInfo]::InvariantCulture))), not at every sync. For a quick retest create a new app or see: $($script:Url.Grs)") }
         return $v
     }
 
@@ -671,13 +692,13 @@ function Get-Verdict {
         if ($State.LastDownload -and $State.DetectionTime -gt $State.LastDownload) {
             # The download is logged in another file that is kept longer than the installation itself.
             $v.Headline = if ($gone) { 'App was removed' } else { 'App is installed' }
-            $v.Why.Add("Intune downloaded the content at $($State.LastDownload.ToString('yyyy-MM-dd HH:mm')). The log lines of the $(if ($gone) { 'uninstall' } else { 'installation' }) are already overwritten, but the later check gives the wanted result.")
+            $v.Why.Add("Intune downloaded the content at $($State.LastDownload.ToString('yyyy-MM-dd HH:mm', [Globalization.CultureInfo]::InvariantCulture)). The log lines of the $(if ($gone) { 'uninstall' } else { 'installation' }) are already overwritten, but the later check gives the wanted result.")
         }
         elseif ($gone) { $v.Headline = 'Nothing to remove, the app is not on the device'; $v.Why.Add("The detection rule does not find the app, so $who did not start the uninstall.") }
         elseif ($State.GrsTime -and $State.Evidence.Count -and $State.Evidence[0].Time -and $State.GrsTime -lt $State.Evidence[0].Time) {
             # Intune ran the app (GRS time), but before the first line that the logs still contain.
             $v.Headline = 'App is installed. The installation is older than the logs: its log lines are overwritten'
-            $v.Why.Add("Intune last started the app at $($State.GrsTime.ToString('yyyy-MM-dd HH:mm')) (GRS time). The oldest log line of this app is from $($State.Evidence[0].Time.ToString('yyyy-MM-dd HH:mm')). The lines of the installation were rotated out.")
+            $v.Why.Add("Intune last started the app at $($State.GrsTime.ToString('yyyy-MM-dd HH:mm', [Globalization.CultureInfo]::InvariantCulture)) (GRS time). The oldest log line of this app is from $($State.Evidence[0].Time.ToString('yyyy-MM-dd HH:mm', [Globalization.CultureInfo]::InvariantCulture)). The lines of the installation were rotated out.")
             $v.Fix.Add('Testing a new package? Uninstall it and install it again while the tool runs, or collect the logs right after the installation.')
         }
         else {
@@ -687,7 +708,7 @@ function Get-Verdict {
         }
         if ($repState) { $v.Why.Add("Last state reported to Intune: $($script:EnforcementStates[$repState]).") }
         $age = if ($State.DetectionTime) { ($Now - $State.DetectionTime).TotalHours } else { 0 }
-        if ($State.SkipTime -or $age -gt 8) { $v.Why.Add("This detection result is from $($State.DetectionTime.ToString('yyyy-MM-dd HH:mm'))$(if ($age -ge 1) { ", $([int]$age) hours ago" }). Intune checks a required app again only about every 8 hours$(if ($State.SkipTime) { " and skipped it at $($State.SkipTime.ToString('HH:mm'))" }), so the device may have changed since. Sync and analyse again for a current result.") }
+        if ($State.SkipTime -or $age -gt 8) { $v.Why.Add("This detection result is from $($State.DetectionTime.ToString('yyyy-MM-dd HH:mm', [Globalization.CultureInfo]::InvariantCulture))$(if ($age -ge 1) { ", $([int]$age) hours ago" }). Intune checks a required app again only about every 8 hours$(if ($State.SkipTime) { " and skipped it at $($State.SkipTime.ToString('HH:mm'))" }), so the device may have changed since. Sync and analyse again for a current result.") }
         if ($repState -in 1006, 1011, 1013) { $v.Headline += ', restart needed'; $v.Fix.Add('Restart the device to finish.') }
         return $v
     }
@@ -727,7 +748,7 @@ function Get-Verdict {
     if ($repState -ge 5000 -or $repCode) {
         & $fail $repCode $(if ($repState -eq 5003) { 'Download' } else { 'Installer' }) $(if ($repCode) { $null } else { $script:EnforcementStates[$repState] })
         $v.Why.Add('This is the last result stored by Intune. The log lines of the attempt itself are already overwritten.')
-        if ($State.InGrs -and $State.GrsTime) { $v.From = $State.GrsTime; $v.Fix.Add("Intune waits for the 24 hour retry rule. Last start: $($State.GrsTime.ToString('yyyy-MM-dd HH:mm')). See: $($script:Url.Grs)") }
+        if ($State.InGrs -and $State.GrsTime) { $v.From = $State.GrsTime; $v.Fix.Add("Intune waits for the 24 hour retry rule. Last start: $($State.GrsTime.ToString('yyyy-MM-dd HH:mm', [Globalization.CultureInfo]::InvariantCulture)). See: $($script:Url.Grs)") }
         return $v
     }
     if ($State.Desired -eq 'NotPresent' -and -not $gone -and $State.Detection -eq 'NotDetected') {
@@ -736,13 +757,13 @@ function Get-Verdict {
         $v.Why.Add('The app is assigned as Required, but another app on this device is set to supersede it.')
         $v.Fix.Add('Test the newer app instead, or remove the supersedence or the assignment of the newer app.'); return $v
     }
-    if ($State.ScheduleStart -and $State.ScheduleStart -gt $Now) { $v.Headline = "Scheduled, starts at $($State.ScheduleStart.ToString('yyyy-MM-dd HH:mm'))"; $v.Stage = 'Schedule'; return $v }
+    if ($State.ScheduleStart -and $State.ScheduleStart -gt $Now) { $v.Headline = "Scheduled, starts at $($State.ScheduleStart.ToString('yyyy-MM-dd HH:mm', [Globalization.CultureInfo]::InvariantCulture))"; $v.Stage = 'Schedule'; return $v }
     if ($State.BlockedBy) { $v.Headline = 'Waiting for another app to finish first'; $v.Stage = 'Dependency'; $v.Why.Add("Blocking app ID: $($State.BlockedBy)"); return $v }
     if ($State.InGrs) { $v.Headline = 'Waiting for the 24 hour retry rule'; $v.Stage = 'Schedule'; $v.Why.Add("The last attempt started at $($State.GrsTime) and the app is still not detected. See: $($script:Url.Grs)"); return $v }
     if ($State.CycleDone) {
         # Never only "look at the raw lines": say what the log proves, what it does not, and what to test next.
         $v.Stage = 'Check-in'; $v.From = $State.CycleStart
-        $base = "Last check: $($State.CycleStart.ToString('yyyy-MM-dd HH:mm')). Detection: $(if ($State.Detection) { $State.Detection } else { 'not logged' }), requirements: $(if ($State.Applicability) { $State.Applicability } else { 'not logged' })."
+        $base = "Last check: $($State.CycleStart.ToString('yyyy-MM-dd HH:mm', [Globalization.CultureInfo]::InvariantCulture)). Detection: $(if ($State.Detection) { $State.Detection } else { 'not logged' }), requirements: $(if ($State.Applicability) { $State.Applicability } else { 'not logged' })."
         if ($State.NoAction -and $State.Intent -eq 1) {
             $v.Headline = 'Available app: Intune waits until somebody starts it in the Company Portal'
             $v.Why.Add($base); $v.Why.Add('AppActionProcessor.log: "No action required for app". For an available app this is normal until the user clicks Install.')

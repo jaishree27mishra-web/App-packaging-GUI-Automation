@@ -1,5 +1,11 @@
 # Report.ps1 - console output and the HTML report. Everything from logs, articles or AI is HTML-encoded.
 
+function Protect-CsvCell {
+    # A cell that starts with = + - @, a tab or a line break is a formula for Excel. A quote in front keeps it text. Names and notes come from Intune and the logs.
+    param($Value)
+    $x = "$Value"; if ($x -match '^[=+\-@\t\r\n]') { return "'$x" }; return $x
+}
+
 function Protect-Html { param($Text) [Net.WebUtility]::HtmlEncode("$Text") }
 
 $script:LevelColor = @{ Info = 'Gray'; Good = 'Green'; Warn = 'Yellow'; Bad = 'Red' }
@@ -131,7 +137,7 @@ function New-HtmlReport {
     & $ap (Get-ReportHead "$($v.Status) - $($s.Name)")
     & $ap "<header class=`"$cls`"><div class=`"status`">$(Protect-Html $v.Status)</div><h1>$(Protect-Html $s.Name)</h1><p>$(Protect-Html $v.Headline)</p>"
     if ($v.Code) { & $ap "<p><b>Code:</b> $(Protect-Html $v.Code.Display) &nbsp; <a href=`"$(Protect-Html $v.Code.Url)`" rel=`"noreferrer noopener`" target=`"_blank`">Reference</a></p>" }
-    & $ap "<p class=`"dim`">$(if (-not $Analysis.Live) { 'Copied logs of ' })$(Protect-Html (Get-DeviceLabel $Analysis.Live)) &middot; report created $((Get-Date).ToString('yyyy-MM-dd HH:mm:ss'))</p></header>"
+    & $ap "<p class=`"dim`">$(if (-not $Analysis.Live) { 'Copied logs of ' })$(Protect-Html (Get-DeviceLabel $Analysis.Live)) &middot; report created $((Get-Date).ToString('yyyy-MM-dd HH:mm:ss', [Globalization.CultureInfo]::InvariantCulture))</p></header>"
 
     Add-SuspectSection $h $Analysis.Suspect
     if ($v.Why.Count) { & $ap '<section><h2>Why</h2>'; & $list $v.Why 'ul'; & $ap '</section>' }
@@ -159,11 +165,14 @@ function New-HtmlReport {
     if ($Analysis.PackageLogs.Count) {
         & $ap '<section><h2>Installer logs</h2>'
         foreach ($p in $Analysis.PackageLogs) {
-            & $ap "<h3>$(Protect-Html $p.Name)</h3><p class=`"dim`">$(Protect-Html $p.Kind), last change $($p.Time.ToString('yyyy-MM-dd HH:mm:ss'))$(if ($null -ne $p.ExitCode) { ", exit code $(Protect-Html $p.ExitCode)" })$(if (-not $p.InWindow) { ', not from the last attempt (found by name)' })</p>"
+            & $ap "<h3>$(Protect-Html $p.Name)</h3><p class=`"dim`">$(Protect-Html $p.Kind), last change $($p.Time.ToString('yyyy-MM-dd HH:mm:ss', [Globalization.CultureInfo]::InvariantCulture))$(if ($null -ne $p.ExitCode) { ", exit code $(Protect-Html $p.ExitCode)" })$(if (-not $p.InWindow) { ', not from the last attempt (found by name)' })</p>"
             if ($p.Lines.Count) { & $ap "<pre>$(Protect-Html ($p.Lines -join "`n"))</pre>" } else { & $ap '<p>No error lines found.</p>' }
         }
         & $ap '</section>'
     }
+
+    # The picture of all logs. A click on a log opens its lines.
+    try { & $ap (Get-MapHtml (Get-LogMap $Analysis)) } catch { Write-ToolError 'Report: log map' $_ }
 
     # Logs & solution: the same content as the tab in the window. It replaces the old lists of articles and the AI text.
     $sol = try { Get-Solution $Analysis } catch { Write-ToolError 'Report: solution' $_; $null }
@@ -182,7 +191,7 @@ function New-HtmlReport {
     Add-CheckSection $h $chk
 
     & $ap '<section><h2>Timeline</h2><div class="scroll"><table>'
-    foreach ($e in ($s.Timeline | Select-Object -Last 60)) { & $ap "<tr><td class=`"n dim`">$(if ($e.Time) { $e.Time.ToString('yyyy-MM-dd HH:mm:ss') })</td><td class=`"n`">$(Protect-Html $e.Stage)</td><td class=`"t-$($e.Level)`">$(Protect-Html $e.Text)</td></tr>" }
+    foreach ($e in ($s.Timeline | Select-Object -Last 60)) { & $ap "<tr><td class=`"n dim`">$(if ($e.Time) { $e.Time.ToString('yyyy-MM-dd HH:mm:ss', [Globalization.CultureInfo]::InvariantCulture) })</td><td class=`"n`">$(Protect-Html $e.Stage)</td><td class=`"t-$($e.Level)`">$(Protect-Html $e.Text)</td></tr>" }
     & $ap '</table></div></section>'
 
     $rel = @($Analysis.Events | Where-Object { $_.Related }); $oth = @($Analysis.Events | Where-Object { -not $_.Related })
@@ -193,7 +202,7 @@ function New-HtmlReport {
         if ($oth.Count) { & $ap "<details><summary>Other events at the same time ($($oth.Count)), probably not related</summary>"; & $evt ($oth | Select-Object -Last 60); & $ap '</details>' }
         if ($Analysis.EventsNotReadable.Count) { & $ap "<p class=`"t-Warn`">Not readable (start the tool as administrator): $(Protect-Html ($Analysis.EventsNotReadable -join ', '))</p>" }
         & $ap '</section><section><h2>Registry</h2>'
-        if ($Analysis.Registry.Count) { & $ap '<div class="scroll"><table><tr><th>Scope</th><th>State</th><th>Enforcement</th><th>Error</th><th>Last start</th></tr>'; foreach ($r in $Analysis.Registry) { & $ap "<tr><td>$(Protect-Html $r.Scope)</td><td>$(Protect-Html $r.Compliance)</td><td>$(Protect-Html $r.Enforcement)</td><td>$(if ($r.ErrorCode) { Protect-Html (Get-ErrorInfo $r.ErrorCode).Display })</td><td class=`"n`">$(if ($r.LastStart) { $r.LastStart.ToString('yyyy-MM-dd HH:mm') })</td></tr>" }; & $ap '</table></div>' }
+        if ($Analysis.Registry.Count) { & $ap '<div class="scroll"><table><tr><th>Scope</th><th>State</th><th>Enforcement</th><th>Error</th><th>Last start</th></tr>'; foreach ($r in $Analysis.Registry) { & $ap "<tr><td>$(Protect-Html $r.Scope)</td><td>$(Protect-Html $r.Compliance)</td><td>$(Protect-Html $r.Enforcement)</td><td>$(if ($r.ErrorCode) { Protect-Html (Get-ErrorInfo $r.ErrorCode).Display })</td><td class=`"n`">$(if ($r.LastStart) { $r.LastStart.ToString('yyyy-MM-dd HH:mm', [Globalization.CultureInfo]::InvariantCulture) })</td></tr>" }; & $ap '</table></div>' }
         else { & $ap "<p>$(if ($who -ne 'Intune') { "$who installs this app, so Intune stores nothing about it in the registry." } elseif ($Analysis.IsAdmin -or (Test-IntuneStatus)) { 'No stored result for this app under HKLM\SOFTWARE\Microsoft\IntuneManagementExtension\Win32Apps.' } else { 'The Intune registry keys can only be read as administrator.' })</p>" }
         if ($Analysis.Installed.Count) { & $ap '<h3>Installed programs with a similar name</h3><div class="scroll"><table><tr><th>Name</th><th>Version</th><th>Scope</th><th>Uninstall key</th></tr>'; foreach ($r in $Analysis.Installed) { & $ap "<tr><td>$(Protect-Html $r.Name)</td><td>$(Protect-Html $r.Version)</td><td>$(Protect-Html $r.Scope)</td><td>$(Protect-Html $r.Key)</td></tr>" }; & $ap '</table></div>' }
         & $ap '</section>'

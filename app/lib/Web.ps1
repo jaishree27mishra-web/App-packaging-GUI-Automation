@@ -80,7 +80,7 @@ function ConvertFrom-Post {
     $hostName = ([uri]$Base).Host -replace '^www\.', ''
     foreach ($m in [regex]::Matches($html, '(?is)<a\b[^>]*?href="(https://[^"#]+)[^"]*"[^>]*>(.*?)</a>')) {
         $lt = (ConvertTo-PlainText $m.Groups[2].Value).Trim(); $u = $m.Groups[1].Value
-        if ($lt.Length -ge 20 -and ([uri]$u).Host -like "*$hostName" -and $u -ne $Post.link) { [pscustomobject]@{ Title = $lt; Url = $u; Text = $lt; Date = $null } }
+        if ($lt.Length -ge 20 -and (([uri]$u).Host -eq $hostName -or ([uri]$u).Host.EndsWith(".$hostName", [StringComparison]::OrdinalIgnoreCase)) -and $u -ne $Post.link) { [pscustomobject]@{ Title = $lt; Url = $u; Text = $lt; Date = $null } }
     }
     [pscustomobject]@{ Title = $title; Url = $Post.link; Text = "$title`n$(ConvertTo-PlainText ($html -replace '(?is)<a\b[^>]*>.*?</a>', ' '))"; Date = $Post.date }
 }
@@ -148,7 +148,8 @@ function Get-ErrorQuery {
     $t = Protect-Text $first.Text (Get-RedactionList @(Get-Variable -Name RedactWord -ValueOnly -ErrorAction SilentlyContinue) $an.State.Name)
     $t = $t -replace '[A-Za-z]:\\[^\s"'']*', ' ' -replace '\\\\\S+', ' ' -replace '<[A-Z]+>', ' ' -replace '\{?[0-9a-fA-F]{8}-[0-9a-fA-F-]{27,}\}?', ' ' -replace '\[[^\]]*\]', ' ' -replace '\b\d[\d:.\-/]*\b', ' ' -replace '[^\w\s\-\.]', ' '
     foreach ($w in (Get-NameToken $an.State.Name)) { if ($w.Length -ge 3) { $t = [regex]::Replace($t, "(?i)\b$([regex]::Escape($w))\b", ' ') } }
-    $words = @(($t -split '\s+') | Where-Object { $_.Length -ge 3 -and $_ -notmatch '^(Win32App|AppWorkload|IntuneManagementExtension|ActionProcessor|Process|App|Info|for|the|and|with|from|was|were|are|has|have|had|but|this|that|into|onto)$' } | Select-Object -First 9)
+    # Only plain words leave the device: a word with a dot, an underscore, a dash, a digit or capitals inside (server, account, host or product names) is dropped, and so is a long one.
+    $words = @(($t -split '\s+') | ForEach-Object { $_.Trim('.', '-') } | Where-Object { $_.Length -ge 3 -and $_.Length -le 20 -and $_ -cmatch '^[A-Za-z][a-z]+$' -and $_ -notmatch '^(Win32App|AppWorkload|IntuneManagementExtension|ActionProcessor|Process|App|Info|for|the|and|with|from|was|were|are|has|have|had|but|this|that|into|onto|user|server|account|host|domain)$' } | Select-Object -First 9)
     return ($words -join ' ').Trim()
 }
 
@@ -257,7 +258,7 @@ function Find-Article {
             if ([regex]::Matches("$($it.Title)", '[^\x00-\u024F\u2010-\u2030]').Count -gt 5) { $score -= 30 }
             $score += switch ($j.Tier) { 'Microsoft' { 12 } 'MVP blog' { 8 } default { 4 } }
             if ($infoList.Count -gt 1 -and $j.Info -eq $infoList[0]) { $score += 5 }
-            $when = [datetime]::MinValue; $dateText = ''; if ($it.Date -and [datetime]::TryParse("$($it.Date)", [Globalization.CultureInfo]::InvariantCulture, 'None', [ref]$when)) { $dateText = $when.ToString('yyyy-MM-dd'); if ($when -gt (Get-Date).AddYears(-3)) { $score += 4 } }
+            $when = [datetime]::MinValue; $dateText = ''; if ($it.Date -and [datetime]::TryParse("$($it.Date)", [Globalization.CultureInfo]::InvariantCulture, 'None', [ref]$when)) { $dateText = $when.ToString('yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture); if ($when -gt (Get-Date).AddYears(-3)) { $score += 4 } }
             $codeText = if ($j.Info) { $j.Info.Display } else { '' }
             $fit = Test-ArticleFit "$($it.Title)" "$($it.Text)" $codeText $Installer ($inBody -or $j.Kind -like 'mcp*' -or $j.Kind -like '*-text')
             if ($j.Kind -eq 'mcp-topic') { $fit = [pscustomobject]@{ Fits = ("$($it.Title) $($it.Text)" -match $script:OnTopicRx); Why = "General Microsoft article about '$Topic'. It names no error code." } }

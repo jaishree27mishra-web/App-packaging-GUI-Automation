@@ -4,18 +4,33 @@ $script:ImeLogNames = 'AgentExecutor', 'AppActionProcessor', 'AppWorkload', 'Cli
 
 function Test-Admin { (New-Object Security.Principal.WindowsPrincipal ([Security.Principal.WindowsIdentity]::GetCurrent())).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator) }
 
+function Get-SignedInUser {
+    # DOMAIN\user of the person at the device. Windows names only the console user, so on a VM reached by RDP or Enhanced Session
+    # the owner of Explorer counts: first in the session of the tool, else any. Read-only.
+    try { $who = "$((Get-CimInstance Win32_ComputerSystem -ErrorAction Stop).UserName)"; if ($who) { return $who } } catch { Write-Verbose 'No console user.' }
+    try {
+        $all = @(Get-CimInstance Win32_Process -Filter "Name='explorer.exe'" -ErrorAction Stop)
+        $mine = (Get-Process -Id $PID).SessionId
+        foreach ($p in @($all | Where-Object { $_.SessionId -eq $mine }) + @($all | Where-Object { $_.SessionId -ne $mine })) {
+            $o = Invoke-CimMethod -InputObject $p -MethodName GetOwner -ErrorAction SilentlyContinue
+            if ($o -and $o.User) { return $(if ($o.Domain) { "$($o.Domain)\$($o.User)" } else { "$($o.User)" }) }
+        }
+    } catch { Write-Verbose 'No Explorer owner.' }
+    return ''
+}
+
 function Get-SignedInSid {
-    # SID of the user signed in at the console, for per-user detection rules (HKU\<SID>). Read-only.
-    try { $who = "$((Get-CimInstance Win32_ComputerSystem -ErrorAction Stop).UserName)"; if ($who) { ([Security.Principal.NTAccount]$who).Translate([Security.Principal.SecurityIdentifier]).Value } } catch { $null }
+    # SID of the signed-in user, for per-user detection rules (HKU\<SID>). Read-only.
+    try { $who = Get-SignedInUser; if ($who) { ([Security.Principal.NTAccount]$who).Translate([Security.Principal.SecurityIdentifier]).Value } } catch { $null }
 }
 
 function Get-BootTime { try { (Get-CimInstance Win32_OperatingSystem -ErrorAction Stop).LastBootUpTime } catch { $null } }
 
 function Test-UserAdmin {
     # Is the signed-in user a local admin? Read-only. The token of the user knows also the Entra groups (S-1-12-1-...) in Administrators.
-    $who = try { "$((Get-CimInstance Win32_ComputerSystem -ErrorAction Stop).UserName)" } catch { '' }
+    $who = Get-SignedInUser
     $me = [Security.Principal.WindowsIdentity]::GetCurrent()
-    if (-not $who) { return [pscustomobject]@{ Admin = $null; User = ''; How = 'Nobody is signed in at the console.' } }
+    if (-not $who) { return [pscustomobject]@{ Admin = $null; User = ''; How = 'Nobody is signed in.' } }
     if ($me.Name -ieq $who) { $a = [bool]($me.Groups | Where-Object { $_.Value -eq 'S-1-5-32-544' }); return [pscustomobject]@{ Admin = $a; User = $who; How = 'Groups in the sign-in token of the user, Entra groups included.' } }
     try {
         $sid = ([Security.Principal.NTAccount]$who).Translate([Security.Principal.SecurityIdentifier]).Value
@@ -168,11 +183,18 @@ function Compare-RuleValue {
 }
 
 function Expand-RulePath {
+    # The path as the Intune agent sees it. With 'Associated with a 32-bit app on 64-bit clients' it is a 32-bit process:
+    # %ProgramFiles% and %CommonProgramFiles% are the (x86) folders, and Windows redirects System32 to SysWOW64 (except the few folders Windows never redirects).
     param([string]$Path, [bool]$Use32)
     $p = $Path
-    if ($Use32 -and ${env:ProgramFiles(x86)}) { $p = $p -replace '(?i)%ProgramFiles%', ${env:ProgramFiles(x86)}.Replace('$', '$$') }
-    elseif ($env:ProgramW6432) { $p = $p -replace '(?i)%ProgramFiles%', $env:ProgramW6432.Replace('$', '$$') }
-    [Environment]::ExpandEnvironmentVariables($p)
+    if ($Use32 -and ${env:ProgramFiles(x86)}) { $p = $p -replace '(?i)%ProgramFiles%', ${env:ProgramFiles(x86)}.Replace('$', '$$'); if (${env:CommonProgramFiles(x86)}) { $p = $p -replace '(?i)%CommonProgramFiles%', ${env:CommonProgramFiles(x86)}.Replace('$', '$$') } }
+    elseif ($env:ProgramW6432) { $p = $p -replace '(?i)%ProgramFiles%', $env:ProgramW6432.Replace('$', '$$'); if ($env:CommonProgramW6432) { $p = $p -replace '(?i)%CommonProgramFiles%', $env:CommonProgramW6432.Replace('$', '$$') } }
+    $p = [Environment]::ExpandEnvironmentVariables($p)
+    if ($Use32 -and [Environment]::Is64BitOperatingSystem -and $env:windir) {
+        $sys = [regex]::Escape((Join-Path $env:windir 'System32'))
+        if ($p -match "(?i)^$sys(\\|$)" -and $p -notmatch "(?i)^$sys\\(catroot2?|driverstore|drivers\\etc|logfiles|spool)(\\|$)") { $p = (Join-Path $env:windir 'SysWOW64') + $p.Substring((Join-Path $env:windir 'System32').Length) }
+    }
+    return $p
 }
 
 function Test-DetectionRule {
@@ -459,7 +481,7 @@ function Get-RelatedEvent {
             $rel = $false; foreach ($k in $keys) { if ($msg.IndexOf($k, [StringComparison]::OrdinalIgnoreCase) -ge 0) { $rel = $true; break } }
             if (-not $rel) { $rel = (Get-TokenScore $tokens $msg) -ge 0.5 }
             if ($src.Block -or $src.Audit) { $rel = Test-OwnBlock $msg $State }
-            $list.Add([pscustomobject]@{ Time = $e.TimeCreated; Log = $src.Label; Id = $e.Id; Level = "$($e.LevelDisplayName)"; Provider = "$($e.ProviderName)"; Data = $data; Message = $msg; Related = $rel; Block = [bool]$src.Block; Audit = [bool]$src.Audit })
+            $list.Add([pscustomobject]@{ Time = $e.TimeCreated; Log = $src.Label; Id = $e.Id; Level = "$($e.LevelDisplayName)"; LevelValue = [int]$e.Level; Provider = "$($e.ProviderName)"; Data = $data; Message = $msg; Related = $rel; Block = [bool]$src.Block; Audit = [bool]$src.Audit })
         }
     }
     [pscustomobject]@{ Events = @($list | Sort-Object Time); NotReadable = $missing.ToArray(); NotThere = $none.ToArray() }

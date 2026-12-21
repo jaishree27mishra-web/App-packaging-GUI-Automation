@@ -110,9 +110,43 @@ function Get-PackageAdvice {
         if ($Record.Limit -and $minutes -gt 0.6 * $Record.Limit) { & $say 'Warn' "The installation took $([math]::Round($minutes)) of $($Record.Limit) allowed minutes. Raise 'Installation time required' in Intune for slower devices." }
     }
     $wait = @($s.System | Where-Object { $_.Kind -eq 'Waits for a restart' -and $_.State -eq 'New' }); if ($wait.Count -or $Record.ExitCode -in '3010', '1641') { & $say 'Warn' "A restart is needed$(if ($wait.Count) { ", $($wait.Count) files wait for it: $(& $few ($wait | ForEach-Object { $_.Path }) 2)" })." }
+    if ($Record.Kind -eq 'Own' -and "$($Record.Context)" -like 'SYSTEM*') { & $add 'Started as' "$($Record.Context), from a protected copy of the package folder, without a window" }
+    # The recommended rule, tested live right after the tracked setup (Test-RecordedRule). After an uninstallation it must not match.
+    foreach ($t in @(if ($Record.PSObject.Properties['RuleCheck']) { $Record.RuleCheck | Where-Object { $_ } })) {
+        & $add "Detection rule tested ($($t.Type))" "$($t.Result) on this device: $($t.Actual)"
+        if ($t.Good -or $t.Result -eq 'Not tested') { continue }
+        if ($Record.Action -eq 'Uninstall') { & $say 'Warn' "The $("$($t.Type)".ToLowerInvariant()) rule of the installation still finds the app after the uninstallation ($($t.Actual)). Intune would report the uninstallation as failed." }
+        else { & $say 'Warn' "The recommended $("$($t.Type)".ToLowerInvariant()) rule does not find the app right after the setup ($($t.Actual)). Intune would report the installation as failed.$(if ($t.Hint) { " $($t.Hint)" })" }
+    }
     & $add 'Duration' $(if ($minutes -ge 2) { "$([math]::Round($minutes, 1)) minutes" } else { "$([math]::Round($minutes * 60)) seconds" })
     if ($Record.ExitCode) { & $add 'Exit code' $Record.ExitCode }
     return [pscustomobject]@{ Facts = $fact.ToArray(); Checks = $check.ToArray(); Summary = $s }
+}
+
+function Get-RecommendedRule {
+    # The recommended detection rules of a recorded installation, in the form Intune stores them, so that Test-DetectionRule can test them on this device.
+    # The same rules that Get-PackageAdvice recommends: MSI product code or uninstall entry, and the version of the main program.
+    param($Record)
+    $s = Get-ChangeSummary $Record; $main = Select-MainProgram $Record; $exe = Select-MainFile $Record $s $main
+    $rule = { param([int]$Type, $Text) [pscustomobject]@{ InstallEx = '{"RunAs":1}'; DetectionRule = (ConvertTo-Json -Compress -Depth 4 -InputObject @([ordered]@{ DetectionType = $Type; DetectionText = (ConvertTo-Json -Compress -InputObject $Text) })) } }
+    if ($main -and $main.Msi -and $main.Key) { & $rule 1 ([ordered]@{ ProductCode = "$($main.Key)"; ProductVersion = "$($main.Version)"; ProductVersionOperator = $(if ($main.Version) { 5 } else { 0 }) }) }
+    elseif ($main -and $main.Key -and $main.Version -and -not $main.User) { & $rule 0 ([ordered]@{ Path = "HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\$($main.Key)"; KeyName = 'DisplayVersion'; DetectionType = 5; Operator = 5; DetectionValue = "$($main.Version)"; Check32BitOn64System = [bool]$main.Is32 }) }
+    # A program in one user profile is not tested: an app for SYSTEM must not be detected there, and the rule would point to the profile of SYSTEM.
+    if ($exe -and $exe.Version -and $exe.Path -notmatch '\\Users\\[^\\]+\\AppData\\') { & $rule 2 ([ordered]@{ Path = (Split-Path $exe.Path); FileOrFolderName = (Split-Path $exe.Path -Leaf); DetectionType = 4; Operator = 5; DetectionValue = "$($exe.Version)"; Check32BitOn64System = $false }) }
+}
+
+function Test-RecordedRule {
+    # Tests the recommended detection rules live, right after a tracked setup, the way Intune tests them right after the installer.
+    # After an installation they must match. After an uninstallation the rules of the newest saved installation of the same app must not match.
+    param($Record, [string]$Folder)
+    $from = $Record; $want = $Record.Action -ne 'Uninstall'
+    if (-not $want) {
+        $h = @(Get-ChangeHead $Folder $Record.Id | Where-Object { $_.Action -ne 'Uninstall' -and $_.Start -lt $Record.Start } | Select-Object -First 1); if (-not $h.Count) { return }
+        $from = Read-ChangeRecord $h[0].File
+    }
+    foreach ($p in @(Get-RecommendedRule $from)) {
+        foreach ($t in @(Test-DetectionRule $p $true)) { [pscustomobject]@{ Type = $t.Type; Rule = $t.Rule; Actual = $t.Actual; Result = $t.Result; Good = (($t.Result -eq 'Match') -eq $want) -and $t.Result -ne 'Not tested'; Hint = $t.Hint } }
+    }
 }
 
 function Get-ChangeNote {
@@ -150,10 +184,10 @@ function Write-ChangeSummary {
 function Export-ChangeList {
     # All changes for Excel, also the ones that are hidden in the report. Text that Excel would run as a formula gets a leading apostrophe.
     param($Record, [string]$Path)
-    $safe = { param($x) if ("$x" -match '^[=+\-@]') { "'$x" } else { "$x" } }
+    $safe = { param($x) Protect-CsvCell $x }
     $Record.Items | Sort-Object @{ e = { $_.Noise } }, Group, Folder, Path | ForEach-Object {
         $note = @($(if ($_.Late) { 'after the installer had returned' } else { '' }), $(if ($_.Noise) { 'probably Windows or another program' } else { '' }), $(if ($_.Group -eq 'File' -and [IntuneAppWatch.Files]::IsTemp($_.Path)) { 'temporary' } else { '' })) | Where-Object { $_ }
-        [pscustomobject][ordered]@{ Area = $(if ($_.Group -eq 'Left') { 'Left behind' } else { $_.Group }); State = $(if ($_.Group -eq 'Left') { "Still there ($($_.State))" } else { $_.State }); Type = $_.Kind; Path = (& $safe $_.Path); Detail = (& $safe $_.Detail); Version = (& $safe $_.Version); Company = (& $safe $_.Company); Bits = $_.Bits; Size = $_.Size; Time = $_.Time.ToString('yyyy-MM-dd HH:mm:ss'); Note = $note -join ', ' }
+        [pscustomobject][ordered]@{ Area = $(if ($_.Group -eq 'Left') { 'Left behind' } else { $_.Group }); State = $(if ($_.Group -eq 'Left') { "Still there ($($_.State))" } else { $_.State }); Type = $_.Kind; Path = (& $safe $_.Path); Detail = (& $safe $_.Detail); Version = (& $safe $_.Version); Company = (& $safe $_.Company); Bits = $_.Bits; Size = $_.Size; Time = $_.Time.ToString('yyyy-MM-dd HH:mm:ss', [Globalization.CultureInfo]::InvariantCulture); Note = $note -join ', ' }
     } | Export-Csv -LiteralPath $Path -UseCulture -NoTypeInformation -Encoding UTF8
 }
 
@@ -190,7 +224,7 @@ function New-ChangeReport {
     $what = if ($Record.Action -eq 'Uninstall') { 'Uninstallation' } else { 'Installation' }; $csv = [IO.Path]::ChangeExtension($Path, '.csv'); Export-ChangeList $Record $csv
     $cls = if ($a.Checks | Where-Object { $_.Level -eq 'Warn' }) { 'warn' } else { 'good' }
     & $ap (Get-ReportHead "Changes - $($Record.Name)")
-    & $ap "<header class=`"$cls`"><div class=`"status`">$what`: all changes</div><h1>$(Protect-Html $Record.Name)</h1><p>$(Protect-Html (Get-ChangeCount $Record))</p><p class=`"dim`">$(Protect-Html $env:COMPUTERNAME) &middot; $($Record.Start.ToString('yyyy-MM-dd HH:mm:ss')) to $($Record.End.ToString('HH:mm:ss')) &middot; $(Protect-Html $(switch ($Record.Kind) { 'Own' { 'setup started by hand' } 'MSI' { 'MSI app from Intune' } default { 'Win32 app from Intune' } })) &middot; <a href=`"$(Protect-Html ([uri]::EscapeDataString((Split-Path $csv -Leaf))))`">Excel list (CSV)</a></p></header>"
+    & $ap "<header class=`"$cls`"><div class=`"status`">$what`: all changes</div><h1>$(Protect-Html $Record.Name)</h1><p>$(Protect-Html (Get-ChangeCount $Record))</p><p class=`"dim`">$(Protect-Html $env:COMPUTERNAME) &middot; $($Record.Start.ToString('yyyy-MM-dd HH:mm:ss', [Globalization.CultureInfo]::InvariantCulture)) to $($Record.End.ToString('HH:mm:ss')) &middot; $(Protect-Html $(switch ($Record.Kind) { 'Own' { 'setup started by hand' } 'MSI' { 'MSI app from Intune' } default { 'Win32 app from Intune' } })) &middot; <a href=`"$(Protect-Html ([uri]::EscapeDataString((Split-Path $csv -Leaf))))`">Excel list (CSV)</a></p></header>"
     & $ap '<section>'; Add-AdviceHtml $h $a; & $ap '</section>'
     $table = {
         param($rows, $title, $columns, $text)
@@ -223,7 +257,7 @@ function Save-ChangeReport {
     param($Record, [string]$Folder)
     if (-not (Test-Path -LiteralPath $Folder)) { [void](New-Item -ItemType Directory -Path $Folder -Force) }
     $word = if ($Record.Action -eq 'Uninstall') { 'uninstall' } else { 'install' }
-    return New-ChangeReport $Record (Join-Path $Folder "$(Get-SafeName $Record.Name)_$($Record.Start.ToString('yyyyMMdd-HHmmss'))_$word-changes.html")
+    return New-ChangeReport $Record (Join-Path $Folder "$(Get-SafeName $Record.Name)_$($Record.Start.ToString('yyyyMMdd-HHmmss', [Globalization.CultureInfo]::InvariantCulture))_$word-changes.html")
 }
 
 function Compare-ChangeRecord {

@@ -93,17 +93,17 @@ function Initialize-Database {
             foreach ($c in $script:TestRunFacts) { if ($cols -notcontains $c) { & $sql "ALTER TABLE TestRun ADD COLUMN $c TEXT NOT NULL DEFAULT ''" } }
             # A vote counts for the certainty only for the same app version.
             if (@(& $sql 'PRAGMA table_info(Vote)' | ForEach-Object { "$($_.name)" }) -notcontains 'Version') { & $sql "ALTER TABLE Vote ADD COLUMN Version TEXT NOT NULL DEFAULT ''" }
-            & $sql 'INSERT OR IGNORE INTO Info VALUES (''SchemaVersion'', ''3''), (''Computer'', ?), (''Created'', ?)' $env:COMPUTERNAME (Get-Date).ToString('yyyy-MM-dd HH:mm:ss')
+            & $sql 'INSERT OR IGNORE INTO Info VALUES (''SchemaVersion'', ''3''), (''Computer'', ?), (''Created'', ?)' $env:COMPUTERNAME (Get-Date).ToString('yyyy-MM-dd HH:mm:ss', [Globalization.CultureInfo]::InvariantCulture)
             & $sql 'UPDATE Info SET Value = ''3'' WHERE Name = ''SchemaVersion'' AND Value IN (''1'', ''2'')'
             # Clean up: an error that was seen only once, has no fix and no note is noise after 90 days.
-            & $sql 'DELETE FROM Issue WHERE Seen < 2 AND FixFound = '''' AND MyNote = '''' AND LastSeen < ?' (Get-Date).AddDays(-90).ToString('yyyy-MM-dd HH:mm:ss')
-            & $sql 'DELETE FROM Attempt WHERE Started < ?' (Get-Date).AddDays(-365).ToString('yyyy-MM-dd HH:mm:ss')
+            & $sql 'DELETE FROM Issue WHERE Seen < 2 AND FixFound = '''' AND MyNote = '''' AND LastSeen < ?' (Get-Date).AddDays(-90).ToString('yyyy-MM-dd HH:mm:ss', [Globalization.CultureInfo]::InvariantCulture)
+            & $sql 'DELETE FROM Attempt WHERE Started < ?' (Get-Date).AddDays(-365).ToString('yyyy-MM-dd HH:mm:ss', [Globalization.CultureInfo]::InvariantCulture)
         }
         try { Invoke-Db $schema | Out-Null }
         catch {
             if ($_.Exception.GetBaseException().Message -notmatch 'not a database|malformed') { throw }
             # Damaged file: keep it under another name and start a new one.
-            Move-Item -LiteralPath $Path -Destination "$Path.damaged-$((Get-Date).ToString('yyyyMMdd-HHmmss'))" -ErrorAction Stop
+            Move-Item -LiteralPath $Path -Destination "$Path.damaged-$((Get-Date).ToString('yyyyMMdd-HHmmss', [Globalization.CultureInfo]::InvariantCulture))" -ErrorAction Stop
             $out.Created = $true; Invoke-Db $schema | Out-Null
         }
         $script:DbWords = Get-RedactionList $RedactWord ''
@@ -205,7 +205,7 @@ function Save-TestResult {
     if (-not $script:DbPath -or -not $v.Tested -or -not $v.From -or $v.Status -notin 'FAILED', 'SUCCESS') { return '' }
     $sig = if ($v.Status -eq 'FAILED') { Get-IssueSignature $Analysis } else { $null }
     if ($v.Status -eq 'FAILED' -and -not $sig) { return '' }
-    $st = $Analysis.State; $key = Get-AppKey $st.Name; $start = $v.From.ToString('yyyy-MM-dd HH:mm:ss'); $attempt = "$($st.Id)|$start"; $set = Get-AppSetting $Analysis; $json = $set | ConvertTo-Json -Compress
+    $st = $Analysis.State; $key = Get-AppKey $st.Name; $start = $v.From.ToString('yyyy-MM-dd HH:mm:ss', [Globalization.CultureInfo]::InvariantCulture); $attempt = "$($st.Id)|$start"; $set = Get-AppSetting $Analysis; $json = $set | ConvertTo-Json -Compress
     # One line of the test record: app, version, date, computer, result, exit code, time and package check.
     $a = if ($st.Attempts.Count) { $st.Attempts[$st.Attempts.Count - 1] } else { $null }; $run = if ($a -and $a.Runs.Count) { $a.Runs[$a.Runs.Count - 1] } else { $null }
     $min = if ($run -and $run.ExitTime -and $a.Start) { [string][math]::Round(($run.ExitTime - $a.Start).TotalMinutes, 1) } elseif ($v.To -and $v.From) { [string][math]::Round(($v.To - $v.From).TotalMinutes, 1) } else { '' }

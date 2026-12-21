@@ -247,7 +247,7 @@ function Get-ErrorInfo {
     }
     [pscustomobject]@{
         Code = $n; Hex = $hex; Win32 = $win32; Known = $known; Tokens = $tokens.ToArray(); Search = $tokens[0]; Phrase = $phrase; Need = $need
-        Display = $(if ($null -ne $win32 -and $n -ge 0) { if ($win32 -le 65535) { "$win32 ($('0x8007{0:X4}' -f $win32))" } else { "$win32" } } elseif ($null -ne $win32) { "$hex ($win32)" } else { $hex })
+        Display = $(if ($null -ne $win32 -and $n -ge 0) { if ($win32 -gt 0 -and $win32 -le 65535) { "$win32 ($('0x8007{0:X4}' -f $win32))" } else { "$win32" } } elseif ($null -ne $win32) { "$hex ($win32)" } else { $hex })
         Title = $entry.Title; Why = $entry.Why; Fix = @($entry.Fix); Url = $entry.Url
     }
 }

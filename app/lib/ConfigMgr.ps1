@@ -112,6 +112,8 @@ function Update-CmState {
             # After an exit code that is not a success there is no detection any more. The state from before must not look like a result.
             if (-not $good) { $a.Status = 'Failed'; $a.DetectionAfter = $null; $State.Detection = $null }
             elseif ($a.DetectionAfter -and $a.DetectionAfter -ne $want) { $a.Status = 'Failed'; $a.NotDetectedAfterSuccess = $true }
+            # After a reboot code the client checks the app again only after the restart. Without that check nothing proves the installation yet.
+            elseif (-not $a.DetectionAfter -and $run.Mapping -in 'SoftReboot', 'HardReboot') { $a.Status = $null }
             else { $a.Status = 'Success' }
             return
         }

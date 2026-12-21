@@ -58,6 +58,13 @@ function Get-TimeInLine {
     return $null
 }
 
+function Test-ErrorEvent {
+    # Error or critical. The number counts: the name of the level is in the language of Windows (Erreur, Error, Fout ...).
+    param($Item)
+    if ($Item.PSObject.Properties['LevelValue'] -and $Item.LevelValue) { return [int]$Item.LevelValue -in 1, 2 }
+    return "$($Item.Level)" -match '^(Error|Critical|Fehler|Kritisch|Erreur|Critique|Cr.tico|Fout|Kritiek|Errore|Critico)$'
+}
+
 function Get-DecisiveLine {
     # The lines that decide the result, in the order they happened, with file name and line number. The first real error is marked.
     param($Analysis, [int]$Max = 14)
@@ -96,7 +103,7 @@ function Get-DecisiveLine {
             $all.Add([pscustomobject]@{ Time = $t; File = $pl.Name; Line = $no; Text = (Limit-Line (Hide-Secret $l)); Error = $script:BadWordRx.IsMatch($l); Result = $script:ResultRx.IsMatch($l); First = $false; Seq = [int64](1000000000 + $n++) })
         }
     }
-    foreach ($e in @($an.Events | Where-Object { $_.Related -and ($_.Block -or $_.Level -match '^(Error|Critical|Fehler|Kritisch)$') } | Select-Object -Last 4)) {
+    foreach ($e in @($an.Events | Where-Object { $_.Related -and ($_.Block -or (Test-ErrorEvent $_)) } | Select-Object -Last 4)) {
         $all.Add([pscustomobject]@{ Time = $e.Time; File = "Event Viewer, $($e.Log)"; Line = 0; Event = $e.Id; Text = (Limit-Line $e.Message); Error = $true; Result = $false; First = $false; Seq = [int64]2000000000 })
     }
     $sorted = @($all | Sort-Object @{ e = { if ($_.Time) { $_.Time } else { [datetime]::MaxValue } } }, Seq)
@@ -132,7 +139,7 @@ function Get-LogRow {
         $kind = if ($p.PSObject.Properties['Installer'] -and $p.Installer) { "$($p.Kind), $($p.Installer)" } else { $p.Kind }
         & $row $p.Name $kind "changed $($p.Time.ToString('d MMM HH:mm', $c))" $read $read $err $(if (-not $p.InWindow) { 'Found by its name, not from the time of the last attempt' })
     }
-    foreach ($g in @($an.Events | Group-Object Log)) { & $row "Event Viewer: $($g.Name)" 'Event log' $(if ($an.Period.EventFrom) { "$($an.Period.EventFrom.ToString('d MMM HH:mm', $c)) to $($an.Period.EventTo.ToString('HH:mm', $c))" } else { $span }) $g.Count @($g.Group | Where-Object { $_.Related }).Count @($g.Group | Where-Object { $_.Level -match '^(Error|Critical|Fehler|Kritisch)$' -or $_.Block }).Count }
+    foreach ($g in @($an.Events | Group-Object Log)) { & $row "Event Viewer: $($g.Name)" 'Event log' $(if ($an.Period.EventFrom) { "$($an.Period.EventFrom.ToString('d MMM HH:mm', $c)) to $($an.Period.EventTo.ToString('HH:mm', $c))" } else { $span }) $g.Count @($g.Group | Where-Object { $_.Related }).Count @($g.Group | Where-Object { (Test-ErrorEvent $_) -or $_.Block }).Count }
 }
 
 function Get-MissingLog {
@@ -594,7 +601,7 @@ function Save-SolutionVote {
     if (-not $steps.Count) { return 'Not saved: there was no step to rate.' }
     $json = ConvertTo-Json -Compress -InputObject @($steps | ForEach-Object { Protect-Text $_ $script:DbWords })
     try {
-        Invoke-Db { param($sql) & $sql 'INSERT INTO Vote (AppKey, Fingerprint, Result, Steps, Voted, Version) VALUES (?, ?, ?, ?, ?, ?)' (Get-AppKey $Analysis.State.Name) $sig.Fingerprint $Result $json (Get-Date).ToString('yyyy-MM-dd HH:mm:ss') (Get-TestVersion $Analysis) } | Out-Null
+        Invoke-Db { param($sql) & $sql 'INSERT INTO Vote (AppKey, Fingerprint, Result, Steps, Voted, Version) VALUES (?, ?, ?, ?, ?, ?)' (Get-AppKey $Analysis.State.Name) $sig.Fingerprint $Result $json (Get-Date).ToString('yyyy-MM-dd HH:mm:ss', [Globalization.CultureInfo]::InvariantCulture) (Get-TestVersion $Analysis) } | Out-Null
         return $(if ($Result -eq 'worked') { 'Saved. Next time this fix comes first.' } else { 'Saved. Next time these steps come last.' })
     } catch { Write-ToolError 'Save vote' $_; return "Not saved: $($_.Exception.GetBaseException().Message)" }
 }

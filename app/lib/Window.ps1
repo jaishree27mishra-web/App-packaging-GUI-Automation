@@ -80,8 +80,8 @@ function Get-StoryBlock {
     # The timeline, newest first, one block per day.
     param($Timeline)
     $all = @($Timeline | Where-Object { $_.Time } | Select-Object -Last 80); [array]::Reverse($all)
-    foreach ($g in ($all | Group-Object { $_.Time.ToString('yyyy-MM-dd') })) {
-        $day = if ($g.Name -eq (Get-Date).ToString('yyyy-MM-dd')) { 'Today' } else { $g.Group[0].Time.ToString('dddd, d MMMM', [Globalization.CultureInfo]::InvariantCulture) }
+    foreach ($g in ($all | Group-Object { $_.Time.ToString('yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture) })) {
+        $day = if ($g.Name -eq (Get-Date).ToString('yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture)) { 'Today' } else { $g.Group[0].Time.ToString('dddd, d MMMM', [Globalization.CultureInfo]::InvariantCulture) }
         New-Block $day @(foreach ($e in $g.Group) { New-Line $e.Text -Mark $e.Time.ToString('HH:mm:ss') -Tone $(if ($e.Level -eq 'Info') { '' } else { "$($e.Level)" }) })
     }
 }
@@ -238,7 +238,8 @@ function New-SolutionMessage {
     $busy = switch ($Step) { 'Logs' { 'Searching articles...' } 'Articles' { $(if ($Ai -ne 'Off' -and $an.Verdict.Status -eq 'FAILED') { 'Waiting for the AI. A local AI can take a few minutes.' }) } 'Ask' { 'Asking the AI. A local AI can take a few minutes. You can look at other apps in the meantime.' } default { '' } }
     $blocks = @(Get-SolutionBlock $sol -NoWeb:$NoWeb)
     if ($busy) { $blocks = @(New-Block 'Working' @(New-Line $busy -Tone 'Dim')) + $blocks }
-    [pscustomobject]@{ Key = $Key; Core = $Core; Step = $Step; Blocks = $blocks; CanVote = [bool]$sol.CanVote -and $Step -eq 'Done'; CanAsk = $Step -eq 'Done' -and -not ($an.Ai -and $an.Ai.Used) -and $Ai -ne 'Off'; HasPrompt = $Step -eq 'Done' }
+    [pscustomobject]@{ Key = $Key; Core = $Core; Step = $Step; Blocks = $blocks; CanVote = [bool]$sol.CanVote -and $Step -eq 'Done'; CanAsk = $Step -eq 'Done' -and -not ($an.Ai -and $an.Ai.Used) -and $Ai -ne 'Off'; HasPrompt = $Step -eq 'Done'
+        Map = $(try { Get-LogMap $an } catch { Write-ToolError 'Log map' $_; $null }) }
 }
 
 function Get-SelfCheckBlock {
@@ -247,7 +248,7 @@ function Get-SelfCheckBlock {
 }
 
 function Invoke-DeepJob {
-    # One request of the window: Analyse, Changes, Search, Logs, List, Compare, Ask, Note, TestNote, CmdAi, CmdPrompt, Known, Vote, Prompt, SelfCheck, Certainty, Overview or TestRecord.
+    # One request of the window: Analyse, Changes, Search, Logs, List, Compare, Ask, Note, TestNote, CmdAi, CmdPrompt, Known, Vote, Prompt, Map, SelfCheck, Certainty, Overview or TestRecord.
     param($Shared, $Live, [hashtable]$Cache, $Job)
     $key = $Job.Key; $s = $Live.Session; $have = $Cache[$key]
     if ($Job.Kind -eq 'Known') { Send-Window $Shared 'Page' ([pscustomobject]@{ Title = 'Known errors on this machine'; Sub = 'Results of the apps tested on this computer'; Blocks = @(Get-KnownBlock) }); return }
@@ -258,7 +259,7 @@ function Invoke-DeepJob {
     if ($Job.Kind -eq 'TestRecord') { Send-Window $Shared 'Page' ([pscustomobject]@{ Title = $(if ($app) { "Test record: $app" } else { 'Test record' }); Sub = 'Every tested result saved on this computer and in the evidence files, newest first'; Blocks = @(Get-TestRecordBlock (Get-TestRecord -App $app)); Action = 'Save for approval (HTML, CSV, JSON)'; ActionJob = 'TestRecordExport'; ActionKey = $key }); return }
     if ($Job.Kind -eq 'Compare') {
         $p = if ($script:ChangePath -and $app) { Find-ChangePair $script:ChangePath $app } else { $null }
-        $b = if ($p) { $d = @(Compare-ChangeRecord $p.Old $p.New); New-Block "$($p.Old.Name), $($p.Old.Start.ToString('yyyy-MM-dd HH:mm')) -> $($p.New.Name), $($p.New.Start.ToString('yyyy-MM-dd HH:mm'))" @(if ($d.Count) { foreach ($x in $d) { New-Line "$($x.Area): $($x.Text)" } } else { New-Line 'No difference in files, DLL versions, services, tasks, uninstall entries or firewall rules.' -Tone 'Good' }) }
+        $b = if ($p) { $d = @(Compare-ChangeRecord $p.Old $p.New); New-Block "$($p.Old.Name), $($p.Old.Start.ToString('yyyy-MM-dd HH:mm', [Globalization.CultureInfo]::InvariantCulture)) -> $($p.New.Name), $($p.New.Start.ToString('yyyy-MM-dd HH:mm', [Globalization.CultureInfo]::InvariantCulture))" @(if ($d.Count) { foreach ($x in $d) { New-Line "$($x.Area): $($x.Text)" } } else { New-Line 'No difference in files, DLL versions, services, tasks, uninstall entries or firewall rules.' -Tone 'Good' }) }
              else { New-Block 'Compare' @(New-Line 'Two recorded installations of this app are needed. Install the old and the new version while the tool runs.' -Tone 'Dim') }
         Send-Window $Shared 'Page' ([pscustomobject]@{ Title = "Compare: $app"; Sub = 'The two newest recorded installations, matched by name'; Blocks = @($b) }); return
     }
@@ -310,7 +311,7 @@ function Invoke-DeepJob {
     elseif ($Job.Kind -eq 'Prompt' -and $have) {
         # Exactly what was sent to the AI, or what would be sent. Names and addresses are masked.
         $p = if ($have.An.Ai -and $have.An.Ai.Prompt) { $have.An.Ai.Prompt } else { New-AiPrompt $have.An (Get-RedactionList $RedactWord $have.An.State.Name) }
-        $f = Join-Path $ReportPath "What was sent to the AI - $(Get-SafeName $have.An.State.Name) $((Get-Date).ToString('yyyyMMdd-HHmmss')).txt"
+        $f = Join-Path $ReportPath "What was sent to the AI - $(Get-SafeName $have.An.State.Name) $((Get-Date).ToString('yyyyMMdd-HHmmss', [Globalization.CultureInfo]::InvariantCulture)).txt"
         $head = if ($have.An.Ai -and $have.An.Ai.Prompt) { "Sent to $($have.An.Ai.Engine) $($have.An.Ai.Model)".Trim() } else { 'Not sent yet. This is what Ask AI would send' }
         [IO.File]::WriteAllText($f, "$head. $script:ToolName.`r`n`r`n$p", (New-Object Text.UTF8Encoding $true)); Send-Window $Shared 'Open' $f; return
     }
@@ -329,12 +330,17 @@ function Invoke-DeepJob {
     }
     elseif ($Job.Kind -eq 'CmdPrompt' -and $have) {
         $p = if ($have.PSObject.Properties['CmdAi'] -and $have.CmdAi) { $have.CmdAi.Prompt } else { New-CommandAiPrompt $have.An (Get-RedactionList $RedactWord $have.An.State.Name) }
-        $f = Join-Path $ReportPath "Commands sent to the AI - $(Get-SafeName $have.An.State.Name) $((Get-Date).ToString('yyyyMMdd-HHmmss')).txt"
+        $f = Join-Path $ReportPath "Commands sent to the AI - $(Get-SafeName $have.An.State.Name) $((Get-Date).ToString('yyyyMMdd-HHmmss', [Globalization.CultureInfo]::InvariantCulture)).txt"
         [IO.File]::WriteAllText($f, "$script:ToolName. Names, addresses and keys are masked.`r`n`r`n$p", (New-Object Text.UTF8Encoding $true)); Send-Window $Shared 'Open' $f; return
+    }
+    elseif ($Job.Kind -eq 'Map') {
+        if (-not $have) { Send-Window $Shared 'Note' 'The analysis is not ready yet. Try again in a moment.'; return }
+        $f = Save-LogMap $have.An $ReportPath; Send-Window $Shared 'Open' $f
+        Send-Window $Shared 'Note' "Saved: $f. Passwords are masked, names of computers and users are not. Read it before you send it."; return
     }
     elseif ($Job.Kind -eq 'TestNote' -and $have) {
         $x = try { $Job.Text | ConvertFrom-Json } catch { $null }; $ok = $false
-        if ($x -and $have.An.Verdict.From) { $ok = Set-TestNote "$($have.An.State.Id)|$($have.An.Verdict.From.ToString('yyyy-MM-dd HH:mm:ss'))" "$($x.Note)" -Checks @($x.Checks) }
+        if ($x -and $have.An.Verdict.From) { $ok = Set-TestNote "$($have.An.State.Id)|$($have.An.Verdict.From.ToString('yyyy-MM-dd HH:mm:ss', [Globalization.CultureInfo]::InvariantCulture))" "$($x.Note)" -Checks @($x.Checks) }
         Send-Window $Shared 'Note' $(if ($ok) { 'Saved with the test run.' } else { 'Not saved. This test run is not in the database.' })
     }
     elseif ($Job.Kind -eq 'Note' -and $have) {
@@ -369,7 +375,7 @@ function Invoke-DeepWorker {
         while (-not $Shared.Stop) {
             if (-not $Shared.Jobs.TryDequeue([ref]$job)) { Start-Sleep -Milliseconds 200; continue }
             # When the user clicked on several apps in the meantime, only the last one counts.
-            $next = $null; if ($job.Kind -eq 'Analyse' -and $Shared.Jobs.TryPeek([ref]$next) -and $next.Kind -eq 'Analyse') { continue }
+            $next = $null; if ($job.Kind -eq 'Analyse' -and $Shared.Jobs.TryPeek([ref]$next) -and $next.Kind -eq 'Analyse') { Send-Window $Shared 'Skipped' $job; continue }
             Send-Window $Shared 'Busy' $job
             try { Invoke-DeepJob $Shared $live $cache $job } catch { Send-Window $Shared 'Note' "This did not work: $($_.Exception.GetBaseException().Message)" }
             Send-Window $Shared 'Done' $job
@@ -533,10 +539,15 @@ $script:WindowXaml = @'
         <Grid Margin="36,26,28,0"><Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
           <StackPanel Margin="0,0,20,0"><Grid HorizontalAlignment="Left" Margin="0,0,0,5" Visibility="{Binding Visibility, ElementName=Status}"><Border CornerRadius="12" Opacity="0.15" Background="{Binding Foreground, ElementName=Status}"/><TextBlock x:Name="Status" FontWeight="SemiBold" FontSize="13" Margin="11,3,11,4"/></Grid><TextBlock x:Name="AppName" FontFamily="{StaticResource Big}" FontSize="27" FontWeight="SemiBold" TextWrapping="Wrap" Margin="0,3,0,5"/><TextBox x:Name="Headline" Style="{StaticResource Copy}" FontSize="15"/><TextBox x:Name="Meta" Style="{StaticResource Copy}" Foreground="{DynamicResource Dim}" FontSize="12.5" Margin="0,5,0,0"/></StackPanel>
           <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Top"><Button x:Name="Ask" Style="{StaticResource Plain}" Background="{DynamicResource Accent}" BorderBrush="{DynamicResource Accent}" Foreground="{DynamicResource OnAccent}" Content="Ask AI" Margin="0,0,8,0" Visibility="Collapsed"/><Button x:Name="Logs" Style="{StaticResource Plain}" Content="Download logs" ToolTip="Saves all logs and the report in a folder on the desktop" Visibility="Collapsed"/></StackPanel></Grid>
-        <Grid Grid.Row="1" Margin="36,16,28,0"><StackPanel x:Name="Tabs" Orientation="Horizontal"><RadioButton x:Name="TabResult" Style="{StaticResource Tab}" Content="Result" IsChecked="True"/><RadioButton x:Name="TabStory" Style="{StaticResource Tab}" Content="Timeline"/><RadioButton x:Name="TabChanges" Style="{StaticResource Tab}" Content="Changes"/><RadioButton x:Name="TabCommands" Style="{StaticResource Tab}" Content="Commands"/><RadioButton x:Name="TabSolution" Style="{StaticResource Tab}" Content="Logs &amp; solution"/></StackPanel>
+        <Grid Grid.Row="1" Margin="36,16,28,0"><WrapPanel x:Name="Tabs"><RadioButton x:Name="TabResult" Style="{StaticResource Tab}" Content="Result" IsChecked="True"/><RadioButton x:Name="TabStory" Style="{StaticResource Tab}" Content="Timeline"/><RadioButton x:Name="TabChanges" Style="{StaticResource Tab}" Content="Changes"/><RadioButton x:Name="TabCommands" Style="{StaticResource Tab}" Content="Commands"/><RadioButton x:Name="TabSolution" Style="{StaticResource Tab}" Content="Logs &amp; solution"/><RadioButton x:Name="TabMap" Style="{StaticResource Tab}" Content="Log map"/></WrapPanel>
           <TextBlock x:Name="Working" HorizontalAlignment="Right" VerticalAlignment="Center" FontSize="12.5" Foreground="{DynamicResource Dim}" Margin="0,0,0,4"/>
           <Border Height="1" VerticalAlignment="Bottom" Background="{DynamicResource Line}" Margin="0,0,0,0" Panel.ZIndex="-1"/><Canvas x:Name="Slide" Height="2" VerticalAlignment="Bottom" ClipToBounds="True" Visibility="Collapsed"><Border x:Name="Slider" Width="140" Height="2" CornerRadius="1" Background="{DynamicResource Accent}"/></Canvas></Grid>
-        <ScrollViewer x:Name="Scroll" Grid.Row="2" VerticalScrollBarVisibility="Auto" Focusable="False"><Grid Margin="36,22,28,10"><Grid.ColumnDefinitions><ColumnDefinition MaxWidth="800"/></Grid.ColumnDefinitions><StackPanel><ItemsControl x:Name="Body" ItemTemplate="{StaticResource BlockView}" Focusable="False"/>
+        <ScrollViewer x:Name="Scroll" Grid.Row="2" VerticalScrollBarVisibility="Auto" Focusable="False"><Grid Margin="36,22,28,10"><Grid.ColumnDefinitions><ColumnDefinition MaxWidth="800"/></Grid.ColumnDefinitions><StackPanel>
+            <StackPanel x:Name="MapView" Visibility="Collapsed"><Border CornerRadius="12" Background="{DynamicResource Card}" BorderBrush="{DynamicResource Line}" BorderThickness="1" Padding="18,15,18,18" Margin="0,0,0,14"><StackPanel><TextBlock Text="Logs that were read" FontSize="15.5" FontWeight="SemiBold"/><TextBlock Text="Click a log to see its lines. Red: the error was found here. Yellow: has errors. Green: about this app, no errors. Grey: nothing about this app." Foreground="{DynamicResource Dim}" FontSize="12.5" TextWrapping="Wrap" Margin="0,3,0,16"/><Grid x:Name="MapHost"><Viewbox Stretch="Uniform" StretchDirection="DownOnly" HorizontalAlignment="Center"><Canvas x:Name="MapCanvas"/></Viewbox></Grid></StackPanel></Border>
+              <Border CornerRadius="12" Background="{DynamicResource Card}" BorderBrush="{DynamicResource Line}" BorderThickness="1" Padding="18,15,18,18" Margin="0,0,0,14"><StackPanel><TextBlock x:Name="MapTitle" FontSize="15.5" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/><TextBox x:Name="MapNote" Style="{StaticResource Copy}" Foreground="{DynamicResource Dim}" FontSize="12.5" Margin="0,3,0,10"/>
+                <WrapPanel><Button x:Name="MapCopy" Style="{StaticResource Plain}" Content="Copy lines" Margin="0,0,8,10" ToolTip="Copies all lines of this log. To copy a part, select it and press Ctrl+C."/><Button x:Name="MapFile" Style="{StaticResource Plain}" Content="Open the log file" Margin="0,0,8,10"/><Button x:Name="MapShare" Style="{StaticResource Plain}" Content="Share the map" Margin="0,0,0,10" ToolTip="Saves the map as one file that you can send to another packager. A click on a log works there too."/></WrapPanel>
+                <Border CornerRadius="8" Background="{DynamicResource Field}" BorderBrush="{DynamicResource Line}" BorderThickness="1" Padding="8,8,4,8"><RichTextBox x:Name="MapText" IsReadOnly="True" MaxHeight="380" MinHeight="60" Background="Transparent" Foreground="{DynamicResource Ink}" SelectionBrush="{DynamicResource Accent}" BorderThickness="0" VerticalScrollBarVisibility="Auto" AutomationProperties.Name="Lines of the log"/></Border></StackPanel></Border></StackPanel>
+            <ItemsControl x:Name="Body" ItemTemplate="{StaticResource BlockView}" Focusable="False"/>
             <StackPanel x:Name="ChangeBar" Orientation="Horizontal" Visibility="Collapsed" Margin="0,0,0,24"><Button x:Name="Search" Style="{StaticResource Plain}" Content="Search now, 1 to 2 minutes" Margin="0,0,8,0"/><Button x:Name="List" Style="{StaticResource Plain}" Content="Open the full list" Margin="0,0,8,0"/><Button x:Name="CompareRec" Style="{StaticResource Plain}" Content="Compare with the last version"/></StackPanel>
             <StackPanel x:Name="CommandBar" Orientation="Horizontal" Visibility="Collapsed" Margin="0,0,0,24"><Button x:Name="CmdSave" Style="{StaticResource Plain}" Content="Download" Margin="0,0,8,0" ToolTip="Saves commands, rules, detection and requirement scripts, the package scripts and the PSADT log in a folder on the desktop. Passwords and keys are masked."/><Button x:Name="CmdAi" Style="{StaticResource Plain}" Content="AI suggestion" Margin="0,0,8,0" ToolTip="Asks the AI to score the commands and suggest improvements. Names and keys are masked."/><Button x:Name="CmdSent" Style="{StaticResource Plain}" Content="What is sent to the AI"/></StackPanel>
             <StackPanel x:Name="FeedbackBar" Visibility="Collapsed" Margin="0,0,0,24"><StackPanel Orientation="Horizontal" Margin="0,0,0,12"><RadioButton x:Name="KindProblem" Style="{StaticResource Tab}" GroupName="Kind" Content="Problem" IsChecked="True"/><RadioButton x:Name="KindIdea" Style="{StaticResource Tab}" GroupName="Kind" Content="Idea"/><RadioButton x:Name="KindPraise" Style="{StaticResource Tab}" GroupName="Kind" Content="Praise"/></StackPanel>
@@ -704,7 +715,7 @@ function Update-Search {
 function Set-Body {
     # Fills the page for the open tab. Does nothing when it already shows this, so the place and a selection stay.
     $w = $script:Ui; $d = $w.Detail; if (-not $d) { return }
-    $tab = if ($w.TabStory.IsChecked) { 'Story' } elseif ($w.TabChanges.IsChecked) { 'Changes' } elseif ($w.TabCommands.IsChecked) { 'Commands' } elseif ($w.TabSolution.IsChecked) { 'Solution' } else { 'Result' }
+    $tab = if ($w.TabStory.IsChecked) { 'Story' } elseif ($w.TabChanges.IsChecked) { 'Changes' } elseif ($w.TabCommands.IsChecked) { 'Commands' } elseif ($w.TabSolution.IsChecked) { 'Solution' } elseif ($w.TabMap.IsChecked) { 'Map' } else { 'Result' }
     $r = $w.Results[$d.Key]; if ($r -and $r.Core -ne $d.Core) { $r = $null }; $c = $w.Changes[$d.Key]
     $o = $w.Solutions[$d.Key]; if ($o -and $o.Core -ne $d.Core) { $o = $null }
     Set-Visible $w.Logs $true; Set-Visible $w.Ask ($r -and $r.CanAsk); Set-Visible $w.PageBar $false
@@ -712,10 +723,11 @@ function Set-Body {
     Set-Visible $w.CommandBar ($tab -eq 'Commands' -and $r -and $r.PSObject.Properties['CmdBlocks']); Set-Visible $w.CmdSent ($r -and $r.PSObject.Properties['CanCmdAi'] -and $r.CanCmdAi)
     if (-not ($r -and $r.PSObject.Properties['CanCmdAi'] -and $r.CanCmdAi)) { Set-Visible $w.CmdAi $false }
     Set-Visible $w.SolutionBar ($tab -eq 'Solution' -and $o -and ($o.CanVote -or $o.CanAsk -or $o.HasPrompt)); if ($o) { Set-Visible $w.Worked $o.CanVote; Set-Visible $w.NotHelped $o.CanVote; Set-Visible $w.AskAi $o.CanAsk; Set-Visible $w.Sent $o.HasPrompt }
-    $wait = New-Block 'Logs & solution' @(New-Line $(if (-not $d.Ran) { 'Intune has not started this app yet, so there is nothing to analyse.' } else { 'Reading the logs...' }) -Tone 'Dim')
-    $blocks, $sig = switch ($tab) { 'Story' { $d.Story, $d.Sig } 'Changes' { $(if ($c) { , $c.Blocks } else { , @() }), $(if ($c) { $c.Stamp }) } 'Commands' { if ($r -and $r.PSObject.Properties['CmdBlocks']) { $r.CmdBlocks, "$($r.Stamp)" } else { @((New-Block 'Commands' @(New-Line $(if (-not $d.Ran) { 'Intune has not started this app yet.' } elseif ($d.Key -match '^\{') { 'MSI line-of-business apps have no install command in Intune.' } else { 'Reading the logs...' }) -Tone 'Dim'))), 'wait' } } 'Solution' { if ($o) { $o.Blocks, $o.Stamp } else { , @($wait), 'wait' } } default { if ($r) { $r.Blocks, $r.Stamp } else { $d.Blocks, $d.Sig } } }
+    $map = if ($o -and $o.PSObject.Properties['Map']) { $o.Map }; Set-Visible $w.MapView ($tab -eq 'Map' -and $map -and @($map.Nodes).Count)
+    $wait = New-Block $(if ($tab -eq 'Map') { 'Log map' } else { 'Logs & solution' }) @(New-Line $(if (-not $d.Ran) { 'Intune has not started this app yet, so there is nothing to analyse.' } else { 'Reading the logs...' }) -Tone 'Dim')
+    $blocks, $sig = switch ($tab) { 'Story' { $d.Story, $d.Sig } 'Changes' { $(if ($c) { , $c.Blocks } else { , @() }), $(if ($c) { $c.Stamp }) } 'Commands' { if ($r -and $r.PSObject.Properties['CmdBlocks']) { $r.CmdBlocks, "$($r.Stamp)" } else { @((New-Block 'Commands' @(New-Line $(if (-not $d.Ran) { 'Intune has not started this app yet.' } elseif ($d.Key -match '^\{') { 'MSI line-of-business apps have no install command in Intune.' } else { 'Reading the logs...' }) -Tone 'Dim'))), 'wait' } } 'Solution' { if ($o) { $o.Blocks, $o.Stamp } else { , @($wait), 'wait' } } 'Map' { if ($map) { , @(Get-MapBlock $map); $o.Stamp } else { , @($wait), 'wait' } } default { if ($r) { $r.Blocks, $r.Stamp } else { $d.Blocks, $d.Sig } } }
     $sig = "$($d.Key)|$tab|$sig"; if ($sig -eq $w.Shown) { return }
-    $same = $w.Shown -like "$($d.Key)|$tab|*"; $w.Shown = $sig; $w.Body.ItemsSource = [object[]](Set-FoldState @($blocks)); if (-not $same) { $w.Scroll.ScrollToTop(); Start-Enter $w.Body }
+    $same = $w.Shown -like "$($d.Key)|$tab|*"; $w.Shown = $sig; if ($tab -eq 'Map') { Show-LogMap $map }; $w.Body.ItemsSource = [object[]](Set-FoldState @($blocks)); if (-not $same) { $w.Scroll.ScrollToTop(); Start-Enter $w.Body }
 }
 
 function Show-Head {
@@ -729,7 +741,7 @@ function Show-Detail {
     # New facts about the open app. Asks for the in-depth analysis when there is a final result.
     param($Detail)
     $w = $script:Ui; if ($Detail.Key -ne $w.Key) { return }
-    $w.Detail = $Detail; $text = (Get-Culture).TextInfo.ToLower($Detail.Status)
+    $w.Detail = $Detail; $text = "$($Detail.Status)".ToLowerInvariant()
     Show-Head ($text.Substring(0, 1).ToUpperInvariant() + $text.Substring(1)) (Get-StatusTone $Detail.Status) $Detail.Name $Detail.Headline $Detail.Meta
     $r = $w.Results[$Detail.Key]
     if ($Detail.Settled -and (-not $r -or $r.Core -ne $Detail.Core) -and $w.Asked[$Detail.Key] -ne $Detail.Core) { $w.Asked[$Detail.Key] = $Detail.Core; Send-Job 'Analyse' $Detail.Key $Detail.Core }
@@ -746,7 +758,7 @@ function Request-Change {
 
 function Request-Solution {
     # The tab "Logs & solution" is open but there is no analysis for this state yet (the app is still running or waiting): make one.
-    $w = $script:Ui; if (-not $w.TabSolution.IsChecked -or -not $w.Detail -or $w.Detail.Key -ne $w.Key -or -not $w.Detail.Ran) { return }
+    $w = $script:Ui; if (-not ($w.TabSolution.IsChecked -or $w.TabMap.IsChecked) -or -not $w.Detail -or $w.Detail.Key -ne $w.Key -or -not $w.Detail.Ran) { return }
     $o = $w.Solutions[$w.Key]; if ($o -and $o.Core -eq $w.Detail.Core) { return }
     if ($w.Asked[$w.Key] -eq $w.Detail.Core) { return }
     $w.Asked[$w.Key] = $w.Detail.Core; Send-Job 'Analyse' $w.Key $w.Detail.Core
@@ -756,7 +768,7 @@ function Show-App {
     param([string]$Key)
     $w = $script:Ui; if (-not $Key -or $Key -eq $w.Key) { return }
     $w.Key = $Key; $w.Detail = $null; $w.Shown = ''; $w.Shared.Watch = $Key; $w.Body.ItemsSource = $null; $w.NoteText.Text = ''
-    Set-Visible $w.Tabs $true; foreach ($c in $w.Logs, $w.Ask, $w.NoteBar, $w.TestNoteBar, $w.ChangeBar, $w.FeedbackBar, $w.SolutionBar, $w.PageBar) { Set-Visible $c $false }; $w.TabResult.IsChecked = $true
+    Set-Visible $w.Tabs $true; foreach ($c in $w.MapView, $w.Logs, $w.Ask, $w.NoteBar, $w.TestNoteBar, $w.ChangeBar, $w.FeedbackBar, $w.SolutionBar, $w.PageBar) { Set-Visible $c $false }; $w.TabResult.IsChecked = $true
     $x = $w.Table.Rows.Find($Key); Show-Head '' '' $(if ($x) { $x['Name'] } else { '' }) '' ''; Start-Enter $w.Page 14
     $w.Quiet = $true; try { $w.Apps.SelectedValue = $Key; if ($w.Apps.SelectedItem) { $w.Apps.ScrollIntoView($w.Apps.SelectedItem) } } finally { $w.Quiet = $false }
     Update-Working
@@ -767,7 +779,7 @@ function Show-Page {
     param([string]$Title, [string]$Sub)
     $w = $script:Ui; $w.Key = ''; $w.Detail = $null; $w.Shared.Watch = ''; $w.Shown = ''; $w.Body.ItemsSource = $null
     $w.Quiet = $true; try { $w.Apps.SelectedItem = $null } finally { $w.Quiet = $false }
-    Show-Head '' '' $Title $Sub ''; foreach ($c in $w.Tabs, $w.Logs, $w.Ask, $w.NoteBar, $w.ChangeBar, $w.FeedbackBar, $w.SolutionBar, $w.PageBar) { Set-Visible $c $false }; Update-Working; Start-Enter $w.Page 14
+    Show-Head '' '' $Title $Sub ''; foreach ($c in $w.MapView, $w.Tabs, $w.Logs, $w.Ask, $w.NoteBar, $w.ChangeBar, $w.FeedbackBar, $w.SolutionBar, $w.PageBar) { Set-Visible $c $false }; Update-Working; Start-Enter $w.Page 14
 }
 
 function Show-AboutPage {
@@ -844,6 +856,8 @@ function Receive-Message {
         }
         'Busy' { $w.Job = $d; Update-Working }
         'Done' { $w.Job = $null; if ($d.Kind -eq 'Logs') { $w.Logs.IsEnabled = $true }; Update-Working }
+        # An analysis that was left out for a newer click: when its app is shown again, it is asked for again.
+        'Skipped' { if ($d.Key -and $w.Asked[$d.Key] -eq $d.Text) { $w.Asked.Remove($d.Key) } }
         'Open' { Open-Outside $d }
         'Note' { Show-Hint $d }
         'Notice' { $w.NoticeKey = $d.Key; if (Test-NoticeOn) { [void](Show-Notice $d.Title $d.Text { Show-Front; Show-App $script:Ui.NoticeKey }) } }
@@ -962,7 +976,7 @@ function New-ToolWindow {
     $script:Motion = [Windows.SystemParameters]::ClientAreaAnimation
     $win = [Windows.Markup.XamlReader]::Parse($(if ($script:Motion) { $script:WindowXaml } else { ConvertTo-StillXaml $script:WindowXaml }))
     $shared = [hashtable]::Synchronized(@{ Stop = $false; Ready = $false; Watch = ''; ChangePath = ''; SharedChangePath = ''; Background = $null; Recorder = $null; ReportPath = ''; Out = (New-Object 'Collections.Concurrent.ConcurrentQueue[object]'); Jobs = (New-Object 'Collections.Concurrent.ConcurrentQueue[object]') })
-    $w = @{ Window = $win; Handle = [IntPtr]::Zero; Shared = $shared; Workers = @(); Script = $Script; Bound = $Bound; Names = @{}; Results = @{}; Changes = @{}; Solutions = @{}; PageJob = ''; Source = ''; Asked = @{}; ChangeAsked = @{}; Key = ''; Detail = $null; Shown = ''; Follow = ''; Quiet = $false; Loaded = $false; Job = $null; Sliding = $false; Look = ''; Slow = [datetime]::MinValue; FindAt = $null; HintEnd = $null; HintFade = $false; Ringing = $false; Glide = $null; Gliding = $false; OnFrame = $null; LastBeat = $null; NoticeKey = ''; Pause = $null; PauseAsk = $null; PauseRight = @{ Name = ''; Value = 'Gone' }; Problems = (New-Object Collections.Generic.List[string]) }
+    $w = @{ Window = $win; Handle = [IntPtr]::Zero; Shared = $shared; Workers = @(); Script = $Script; Bound = $Bound; Names = @{}; Results = @{}; Changes = @{}; Solutions = @{}; Map = $null; MapNode = $null; MapPick = @{}; MapButtons = @{}; MapTarget = $null; MapNarrow = $false; PageJob = ''; Source = ''; Asked = @{}; ChangeAsked = @{}; Key = ''; Detail = $null; Shown = ''; Follow = ''; Quiet = $false; Loaded = $false; Job = $null; Sliding = $false; Look = ''; Slow = [datetime]::MinValue; FindAt = $null; HintEnd = $null; HintFade = $false; Ringing = $false; Glide = $null; Gliding = $false; OnFrame = $null; LastBeat = $null; NoticeKey = ''; Pause = $null; PauseAsk = $null; PauseRight = @{ Name = ''; Value = 'Gone' }; Problems = (New-Object Collections.Generic.List[string]) }
     foreach ($n in [regex]::Matches($script:WindowXaml, '<(\w+) x:Name="(\w+)"')) { $c = $win.FindName($n.Groups[2].Value); if ($c) { $w[$n.Groups[2].Value] = $c } }
     $script:Ui = $w; $win.Title = $script:ToolName; Set-WindowLook
 
@@ -982,10 +996,13 @@ function New-ToolWindow {
             elseif ($e.Key -eq 'Down' -and $v.Count) { $script:Ui.Apps.SelectedIndex = 0; $i = $script:Ui.Apps.ItemContainerGenerator.ContainerFromIndex(0); if ($i) { [void]$i.Focus() }; $e.Handled = $true } })
     $w.Clear.add_Click({ $script:Ui.Find.Text = ''; [void]$script:Ui.Find.Focus() })
     $w.Apps.add_SelectionChanged({ $u = $script:Ui; if (-not $u.Quiet -and $u.Apps.SelectedValue) { Show-App $u.Apps.SelectedValue } })
-    foreach ($c in $w.TabResult, $w.TabStory, $w.TabChanges, $w.TabCommands, $w.TabSolution) { $c.add_Checked({ Set-Body; Request-Change; Request-Solution }) }
+    foreach ($c in $w.TabResult, $w.TabStory, $w.TabChanges, $w.TabCommands, $w.TabSolution, $w.TabMap) { $c.add_Checked({ Set-Body; Request-Change; Request-Solution }) }
     $w.Worked.add_Click({ Set-Visible $script:Ui.Worked $false; Set-Visible $script:Ui.NotHelped $false; Send-Job 'Vote' $script:Ui.Key 'worked' })
     $w.NotHelped.add_Click({ Set-Visible $script:Ui.Worked $false; Set-Visible $script:Ui.NotHelped $false; Send-Job 'Vote' $script:Ui.Key 'not helped' })
     $w.AskAi.add_Click({ Set-Visible $script:Ui.AskAi $false; Send-Job 'Ask' $script:Ui.Key }); $w.Sent.add_Click({ Send-Job 'Prompt' $script:Ui.Key })
+    # The map gets smaller with the window, but never too small to read: then the logs stand in one column.
+    $w.MapHost.add_SizeChanged({ param($s, $e) if ($script:Ui.Map -and (Test-MapNarrow) -ne $script:Ui.MapNarrow) { Show-LogMap $script:Ui.Map } })
+    $w.MapCopy.add_Click({ Copy-MapLog }); $w.MapFile.add_Click({ if ($script:Ui.MapNode) { Open-LogFile $script:Ui.MapNode.Path } }); $w.MapShare.add_Click({ Send-Job 'Map' $script:Ui.Key; Show-Hint 'Saving the map...' })
     $w.PageAction.add_Click({ if ($script:Ui.PageJob) { Send-Job $script:Ui.PageJob "$($script:Ui.PageKey)" } })
     $w.TestNoteSave.add_Click({
             $u = $script:Ui; $ticks = @(@(@($u.TnUser, 'Standard user'), @($u.TnRestart, 'Restart checked'), @($u.TnStarts, 'App starts'), @($u.TnClean, 'Uninstall clean')) | Where-Object { $_[0].IsChecked } | ForEach-Object { $_[1] })
@@ -1007,7 +1024,7 @@ function New-ToolWindow {
     $win.add_SourceInitialized({ $u = $script:Ui; $u.Handle = (New-Object Windows.Interop.WindowInteropHelper $u.Window).Handle; $u.Look = ''; Set-WindowLook })
     $win.add_ContentRendered({ if ('IntuneAppWatch.Shell' -as [type]) { [IntuneAppWatch.Shell]::Show($script:Ui.Handle) }; if ($script:Ui.Window.ShowActivated) { Show-Front; [void]$script:Ui.Find.Focus() } })
     $w.OnFrame = [EventHandler] { if (-not (Step-Glide)) { Stop-Glide } }
-    $w.Scroll.add_PreviewMouseWheel({ param($s, $e) if (-not $script:Ui.FeedbackText.IsMouseOver) { $e.Handled = Start-Glide $s $e.Delta } })
+    $w.Scroll.add_PreviewMouseWheel({ param($s, $e) if (-not $script:Ui.FeedbackText.IsMouseOver -and -not $script:Ui.MapText.IsMouseOver) { $e.Handled = Start-Glide $s $e.Delta } })
     $w.Apps.add_PreviewMouseWheel({ param($s, $e) $e.Handled = Start-Glide (Find-Scroller $s) $e.Delta })
     if ($Name) { $w.Find.Text = $Name }
     $timer = New-Object Windows.Threading.DispatcherTimer; $timer.Interval = [timespan]::FromMilliseconds(100); $timer.add_Tick({ Update-Window }); $w.Timer = $timer

@@ -16,6 +16,8 @@ $script:FileSkip = '^[A-Za-z]:\\(?:' + (@(
         'Windows\\System32\\(?:config(?!\\systemprofile)|winevt|sru|LogFiles|SleepStudy|WDI|catroot2|wbem\\(?:Repository|AutoRecover|Logs)|Microsoft|spool\\PRINTERS|Tasks\\Microsoft|DDFs|DriverState|NDF|AppLocker|CodeIntegrity)(?:\\|$)'
         'Program Files \(x86\)\\(?:Microsoft Intune Management Extension|Microsoft\\(?:EdgeUpdate|Temp))(?:\\|$)'
         'Program Files\\(?:Microsoft OneDrive\\StandaloneUpdater|WindowsApps\\(?:Deleted|MutableBackup)|Windows Defender Advanced Threat Protection)'
+        # The copy of a package that the tool runs as SYSTEM, and logs that it saves for another user: never part of the app.
+        'Program Files\\IntuneAppWatch\\(?:Run|Downloaded logs)(?:\\|$)'
         'ProgramData\\(?:USOShared|USOPrivate|Packages|Microsoft\\(?:Windows Defender|Windows Defender Advanced Threat Protection|Windows Security Health|Diagnosis|IntuneManagementExtension|EdgeUpdate|Search|Network|Crypto|SmsRouter|DeviceSync|MapData|NetFramework|ClickToRun\\(?:MachineData|UserData|ProductReleases)|Windows\\(?:WER|CapabilityAccessManager|AppRepository|Caches|SystemData|LfSvc|ClipSVC|DeviceMetadataCache|wfp|ContainerStorage)))(?:\\|$)'
         'Users\\[^\\]+\\(?:ntuser[^\\]*|AppData\\LocalLow|\.[^\\]+)(?:\\|$)'
         'Users\\[^\\]+\\OneDrive[^\\]*\\(?!.*\.lnk$)'
@@ -49,7 +51,7 @@ namespace IntuneAppWatch {
           w.Deleted += delegate(object s, FileSystemEventArgs e) { Add(e.FullPath, 'D'); };
           // Not e.OldFullPath: Windows PowerShell throws there for a path of more than 260 characters, and an error on this thread ends the whole process.
           string top = r.TrimEnd('\\') + "\\"; w.Renamed += delegate(object s, RenamedEventArgs e) { if (!string.IsNullOrEmpty(e.OldName)) Add(top + e.OldName, 'D'); Add(e.FullPath, 'C'); };
-          w.Error += delegate(object s, ErrorEventArgs e) { lock (gate) { lost.Add(DateTime.Now); } };
+          w.Error += delegate(object s, ErrorEventArgs e) { lock (gate) { lost.Add(DateTime.UtcNow); } };
           w.EnableRaisingEvents = true; watchers.Add(w);
         } catch (Exception) { }
       }
@@ -58,18 +60,21 @@ namespace IntuneAppWatch {
     public int Drives { get { return watchers.Count; } }
     void Add(string p, char k) {
       if (string.IsNullOrEmpty(p) || skip.IsMatch(p)) return;
-      DateTime now = DateTime.Now;
+      // The list keeps UTC, so it stays sorted when the clock goes back at the end of summer time. Callers give and get local time.
+      DateTime now = DateTime.UtcNow;
       lock (gate) {
         if (k == 'M') { DateTime t; if (seen.TryGetValue(p, out t) && (now - t).TotalSeconds < 5) return; if (seen.Count > 100000) seen.Clear(); seen[p] = now; }
-        if (log.Count >= 400000) { log.RemoveRange(0, 100000); Started = log[0].T; }
+        if (log.Count >= 400000) { log.RemoveRange(0, 100000); Started = log[0].T.ToLocalTime(); }
+        // A clock set back by hand or by a time sync: the list must stay sorted for the search by time.
+        if (log.Count > 0 && now < log[log.Count - 1].T) now = log[log.Count - 1].T;
         Ev e; e.T = now; e.P = p; e.K = k; log.Add(e);
       }
     }
-    public int Lost(DateTime from, DateTime to) { int n = 0; lock (gate) { foreach (DateTime t in lost) if (t >= from && t <= to) n++; } return n; }
+    public int Lost(DateTime from, DateTime to) { DateTime a = from.ToUniversalTime(), b = to.ToUniversalTime(); int n = 0; lock (gate) { foreach (DateTime t in lost) if (t >= a && t <= b) n++; } return n; }
     public FileCount Count(DateTime from) {
       FileCount c = new FileCount(); HashSet<string> one = new HashSet<string>(StringComparer.OrdinalIgnoreCase); string last = "";
       lock (gate) {
-        for (int i = First(from); i < log.Count; i++) {
+        for (int i = First(from.ToUniversalTime()); i < log.Count; i++) {
           if (log[i].K == 'C') { if (System.IO.Path.HasExtension(log[i].P) && !Files.IsTemp(log[i].P)) { one.Add(log[i].P); last = log[i].P; } } else if (log[i].K == 'D') one.Remove(log[i].P);
         }
       }
@@ -82,18 +87,19 @@ namespace IntuneAppWatch {
       // Busy folders: other programs also wrote there in the half hour before. A virus scanner only touches files, so new and removed files need more than that.
       List<Ev> part; HashSet<string> touched = new HashSet<string>(StringComparer.OrdinalIgnoreCase), busy = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
       lock (gate) {
-        int a = First(from), b = First(to); part = log.GetRange(a, b - a);
-        for (int i = First(from.AddMinutes(-30)); i < a; i++) {
-          bool other = false; for (int n = 0; n + 1 < installs.Length; n += 2) if (log[i].T >= installs[n] && log[i].T <= installs[n + 1]) other = true;
+        DateTime fu = from.ToUniversalTime(), tu = to.ToUniversalTime(); DateTime[] iu = new DateTime[installs.Length]; for (int n = 0; n < iu.Length; n++) iu[n] = installs[n].ToUniversalTime();
+        int a = First(fu), b = First(tu); if (b < a) b = a; part = log.GetRange(a, b - a);
+        for (int i = First(fu.AddMinutes(-30)); i < a; i++) {
+          bool other = false; for (int n = 0; n + 1 < iu.Length; n += 2) if (log[i].T >= iu[n] && log[i].T <= iu[n + 1]) other = true;
           if (!other) (log[i].K == 'M' ? touched : busy).Add(Files.Parent(log[i].P));
         }
       }
       Dictionary<string, FileFact> map = new Dictionary<string, FileFact>(StringComparer.OrdinalIgnoreCase); HashSet<string> parents = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
       foreach (Ev e in part) {
         parents.Add(Files.Parent(e.P)); FileFact f;
-        if (!map.TryGetValue(e.P, out f)) { f = new FileFact(); f.Path = e.P; f.Time = e.T; f.State = e.K == 'C' ? "New" : e.K == 'M' ? "Changed" : "Removed"; map[e.P] = f; continue; }
-        if (e.K == 'C') { f.State = f.State == "Temporary" || f.State == "New" ? "New" : "Changed"; f.Time = e.T; }
-        else if (e.K == 'D') { f.State = f.State == "New" ? "Temporary" : f.State == "Temporary" ? "Temporary" : "Removed"; f.Time = e.T; }
+        if (!map.TryGetValue(e.P, out f)) { f = new FileFact(); f.Path = e.P; f.Time = e.T.ToLocalTime(); f.State = e.K == 'C' ? "New" : e.K == 'M' ? "Changed" : "Removed"; map[e.P] = f; continue; }
+        if (e.K == 'C') { f.State = f.State == "Temporary" || f.State == "New" ? "New" : "Changed"; f.Time = e.T.ToLocalTime(); }
+        else if (e.K == 'D') { f.State = f.State == "New" ? "Temporary" : f.State == "Temporary" ? "Temporary" : "Removed"; f.Time = e.T.ToLocalTime(); }
       }
       FileList r = new FileList(); List<string> moved = new List<string>();
       foreach (KeyValuePair<string, FileFact> x in map) {
@@ -104,7 +110,8 @@ namespace IntuneAppWatch {
         r.Items.Add(f);
       }
       Stopwatch clock = Stopwatch.StartNew();
-      foreach (string d in moved) Files.Walk(d, skip, clock, 10, r, delegate(FileInfo i) {
+      // A junction that a user put in place is not followed: the recorder runs as SYSTEM and would list a folder that user cannot read.
+      foreach (string d in moved) if (!Files.IsLink(d)) Files.Walk(d, skip, clock, 10, r, delegate(FileInfo i) {
         if (map.ContainsKey(i.FullName) || i.CreationTime > to || skip.IsMatch(i.FullName)) return; FileFact f = new FileFact(); f.Path = i.FullName; f.State = "New"; f.Time = i.CreationTime > from ? i.CreationTime : from; map[f.Path] = f; r.Items.Add(f); });
       foreach (FileFact f in r.Items) { f.Late = f.Time > end.AddSeconds(2); string p = Files.Parent(f.Path); f.Noise = (busy.Contains(p) || (f.State == "Changed" || f.State == "Temporary") && touched.Contains(p)) && (f.Path.IndexOf("\\Program Files", StringComparison.OrdinalIgnoreCase) != 2 || f.State == "Changed" && !Files.IsBinary(f.Path)) || Files.IsUserData(f); }
       return r;
@@ -161,6 +168,7 @@ namespace IntuneAppWatch {
           FileVersionInfo v = FileVersionInfo.GetVersionInfo(f.Path); f.Version = v.FileMajorPart + v.FileMinorPart + v.FileBuildPart + v.FilePrivatePart > 0 ? v.FileMajorPart + "." + v.FileMinorPart + "." + v.FileBuildPart + "." + v.FilePrivatePart : (v.FileVersion ?? "").Trim(); f.Company = (v.CompanyName ?? "").Trim(); ReadHeader(f); } catch (Exception) { }
       }
     }
+    public static bool IsLink(string path) { try { return (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0; } catch (Exception) { return true; } }
     public static void Walk(string root, Regex skip, Stopwatch clock, int maxSeconds, FileList r, Action<FileInfo> found) {
       Stack<string> todo = new Stack<string>(); todo.Push(root);
       while (todo.Count > 0) {
